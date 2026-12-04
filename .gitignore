@@ -10,3 +10,6 @@ node_modules/
 
 # Local list for the brand check in test/theme-contract.test.mjs (private names, never commit)
 .forbidden-brands.local
+
+# graphify knowledge graph output (local only, public repo)
+graphify-out/
