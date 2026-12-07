@@ -27,8 +27,12 @@ $script:prevWaiting = @{}   # chiave sessione -> $true
 $script:firstPoll = $true
 $script:summary = $null
 
+# Vivo = risponde la pagina statica "/"; /api/state all'avvio a freddo con molti progetti puo' impiegare vari secondi.
 function Test-Server {
-  try { Invoke-RestMethod -Uri "$base/api/state" -TimeoutSec 2 | Out-Null; return $true } catch { return $false }
+  try {
+    $r = Invoke-WebRequest -Uri "$base/" -UseBasicParsing -TimeoutSec 2
+    return ($r.Content -is [string] -and $r.Content.Contains('<title>Mission Control</title>'))
+  } catch { return $false }
 }
 function Start-Server {
   if (Test-Server) { return }
@@ -129,7 +133,8 @@ function Update-Summary {
   $lv.BeginUpdate()
   $lv.Items.Clear()
   if (-not $script:state) {
-    [void]$lv.Items.Add((New-Object System.Windows.Forms.ListViewItem('server non raggiungibile')))
+    $msg = if ($script:loading) { 'caricamento...' } elseif ($script:lastError) { $script:lastError } else { 'server non raggiungibile' }
+    [void]$lv.Items.Add((New-Object System.Windows.Forms.ListViewItem($msg)))
   } else {
     $rows = @($script:state.projects) | Sort-Object @{ Expression = { $r = $statusRank[(Get-TopStatus $_)]; if ($null -eq $r) { 0 } else { $r } }; Descending = $true }, label
     foreach ($p in $rows) {
@@ -156,41 +161,144 @@ function Update-Summary {
 }
 
 # --- Polling ------------------------------------------------------------------
-function Invoke-Poll {
-  try {
-    $script:state = Invoke-RestMethod -Uri "$base/api/state" -TimeoutSec 3
-  } catch {
-    $script:state = $null
-    $tray.Icon = $downIcon
-    $tray.Text = 'Mission Control - server non raggiungibile'
-    Update-Summary
-    return
-  }
-  $now = @{}
-  $fresh = @()
-  foreach ($p in @($script:state.projects)) {
-    foreach ($s in @($p.sessions)) {
-      if ($s.status -ne 'waiting') { continue }
-      $key = if ($s.pid) { "$($s.pid)" } else { "$($p.slug)|$($s.name)" }
-      $now[$key] = $true
-      if (-not $script:prevWaiting.ContainsKey($key)) { $fresh += [pscustomobject]@{ Project = $p.label; Name = $s.name; For = $s.waitingFor; Slug = $p.slug; HasBeads = $p.hasBeads } }
-    }
-  }
-  $script:prevWaiting = $now
-  $n = $now.Count
-  $tray.Icon = if ($n) { $waitIcon } else { $baseIcon }
-  $t = if ($n) { "Mission Control - $n in attesa" } else { 'Mission Control - nessuna attesa' }
-  $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
+$script:inFlight = $null
+$script:inFlightSince = $null
+$script:deadline = $null
+$script:loading = $false
+$script:lastError = $null
 
-  if ($fresh.Count -and $script:notify -and -not $script:firstPoll) {
-    $first = $fresh[0]
-    $title = if ($fresh.Count -eq 1) { "$($first.Project): attende input" } else { "$($fresh.Count) sessioni attendono input" }
-    $body = ($fresh | ForEach-Object { $x = "$($_.Project) - $($_.Name)"; if ($_.For) { $x += ": $($_.For)" }; $x }) -join "`n"
-    $script:balloonSlug = if ($first.HasBeads) { [string]$first.Slug } else { '' }
-    $tray.ShowBalloonTip(8000, $title, $body.Substring(0, [Math]::Min(250, $body.Length)), [System.Windows.Forms.ToolTipIcon]::Info)
+function Invoke-Poll {
+  if ($script:inFlight) { return }
+
+  $wc = New-Object System.Net.WebClient
+  $wc.Encoding = [System.Text.Encoding]::UTF8
+  $wc.Add_DownloadStringCompleted({
+    param($sender, $e)
+    try {
+      if ($e.Cancelled) {
+        $script:state = $null
+        $script:loading = $false
+        $script:lastError = 'errore /api/state (timeout 60 s)'
+        $tray.Icon = $downIcon
+        $t = "Mission Control - $($script:lastError)"
+        $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
+        return
+      }
+      if ($null -ne $e.Error) {
+        $webEx = $null
+        if ($e.Error -is [System.Net.WebException]) { $webEx = $e.Error }
+        elseif ($e.Error -and $e.Error.InnerException -is [System.Net.WebException]) { $webEx = $e.Error.InnerException }
+
+        if ($webEx -and $webEx.Response -is [System.Net.HttpWebResponse]) {
+          $code = [int]$webEx.Response.StatusCode
+          $script:state = $null
+          $script:loading = $false
+          $script:lastError = "errore /api/state (HTTP $code)"
+          $tray.Icon = $downIcon
+          $t = "Mission Control - $($script:lastError)"
+          $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
+        } else {
+          if (Test-Server) {
+            $script:state = $null
+            $script:loading = $false
+            $script:lastError = 'errore /api/state (connessione interrotta)'
+            $tray.Icon = $downIcon
+            $t = "Mission Control - $($script:lastError)"
+            $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
+          } else {
+            $script:state = $null
+            $script:loading = $false
+            $script:lastError = $null
+            $tray.Icon = $downIcon
+            $tray.Text = 'Mission Control - server non raggiungibile'
+          }
+        }
+        return
+      }
+
+      $parsed = $null
+      $jsonOk = $false
+      try {
+        if ($null -ne $e.Result -and $e.Result.Trim().Length -gt 0) {
+          $parsed = $e.Result | ConvertFrom-Json
+          if ($null -ne $parsed) { $jsonOk = $true }
+        }
+      } catch {
+        $jsonOk = $false
+      }
+
+      if (-not $jsonOk) {
+        $script:state = $null
+        $script:loading = $false
+        $script:lastError = 'errore /api/state (JSON non valido)'
+        $tray.Icon = $downIcon
+        $t = "Mission Control - $($script:lastError)"
+        $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
+        return
+      }
+
+      $script:state = $parsed
+      $script:loading = $false
+      $script:lastError = $null
+
+      $now = @{}
+      $fresh = @()
+      foreach ($p in @($script:state.projects)) {
+        foreach ($s in @($p.sessions)) {
+          if ($s.status -ne 'waiting') { continue }
+          $key = if ($s.pid) { "$($s.pid)" } else { "$($p.slug)|$($s.name)" }
+          $now[$key] = $true
+          if (-not $script:prevWaiting.ContainsKey($key)) { $fresh += [pscustomobject]@{ Project = $p.label; Name = $s.name; For = $s.waitingFor; Slug = $p.slug; HasBeads = $p.hasBeads } }
+        }
+      }
+      $script:prevWaiting = $now
+      $n = $now.Count
+      $tray.Icon = if ($n) { $waitIcon } else { $baseIcon }
+      $t = if ($n) { "Mission Control - $n in attesa" } else { 'Mission Control - nessuna attesa' }
+      $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
+
+      if ($fresh.Count -and $script:notify -and -not $script:firstPoll) {
+        $first = $fresh[0]
+        $title = if ($fresh.Count -eq 1) { "$($first.Project): attende input" } else { "$($fresh.Count) sessioni attendono input" }
+        $body = ($fresh | ForEach-Object { $x = "$($_.Project) - $($_.Name)"; if ($_.For) { $x += ": $($_.For)" }; $x }) -join "`n"
+        $script:balloonSlug = if ($first.HasBeads) { [string]$first.Slug } else { '' }
+        $tray.ShowBalloonTip(8000, $title, $body.Substring(0, [Math]::Min(250, $body.Length)), [System.Windows.Forms.ToolTipIcon]::Info)
+      }
+      $script:firstPoll = $false
+    } finally {
+      if ($script:deadline) { try { $script:deadline.Stop(); $script:deadline.Dispose() } catch {}; $script:deadline = $null }
+      try { if ($sender) { $sender.Dispose() } } catch {}
+      $script:inFlight = $null
+      $script:inFlightSince = $null
+      Update-Summary
+    }
+  })
+
+  $script:inFlight = $wc
+  $script:inFlightSince = [DateTime]::UtcNow
+  $script:deadline = New-Object System.Windows.Forms.Timer
+  $script:deadline.Interval = 60000
+  $script:deadline.Add_Tick({
+    try { $this.Stop(); $this.Dispose() } catch {}
+    $script:deadline = $null
+    if ($script:inFlight) { try { $script:inFlight.CancelAsync() } catch {} }
+  })
+  $script:deadline.Start()
+  try {
+    $wc.DownloadStringAsync([Uri]"$base/api/state")
+  } catch {
+    if ($script:deadline) { try { $script:deadline.Stop(); $script:deadline.Dispose() } catch {}; $script:deadline = $null }
+    try { $wc.Dispose() } catch {}
+    $script:inFlight = $null
+    $script:inFlightSince = $null
+    $script:state = $null
+    $script:loading = $false
+    $script:lastError = 'errore /api/state (avvio richiesta fallito)'
+    $tray.Icon = $downIcon
+    $t = "Mission Control - $($script:lastError)"
+    $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
+    Update-Summary
   }
-  $script:firstPoll = $false
-  Update-Summary
 }
 
 # --- Menu ---------------------------------------------------------------------
@@ -222,10 +330,19 @@ $timer.Interval = $PollMs
 $timer.Add_Tick({ Invoke-Poll })
 
 Start-Server
-Invoke-Poll
+$script:loading = $true
+$tray.Text = 'Mission Control - caricamento...'
 $timer.Start()
+$initTimer = New-Object System.Windows.Forms.Timer
+$initTimer.Interval = 100
+$initTimer.Add_Tick({ $this.Stop(); $this.Dispose(); Invoke-Poll })
+$initTimer.Start()
 try { [System.Windows.Forms.Application]::Run() }
 finally {
-  $timer.Stop(); $tray.Visible = $false; $tray.Dispose()
+  try { $initTimer.Stop(); $initTimer.Dispose() } catch {}
+  if ($script:deadline) { try { $script:deadline.Stop(); $script:deadline.Dispose() } catch {}; $script:deadline = $null }
+  $timer.Stop()
+  if ($script:inFlight) { try { $script:inFlight.CancelAsync(); $script:inFlight.Dispose() } catch {} }
+  $tray.Visible = $false; $tray.Dispose()
   $mutex.ReleaseMutex()
 }
