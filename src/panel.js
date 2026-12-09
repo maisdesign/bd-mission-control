@@ -2691,6 +2691,31 @@ function readConfig() {
   };
 }
 
+function takeCompletionAnnouncement(announce, newlyDoneIds) {
+  if (!announce.enabled || !announce.supported) {
+    return null;
+  }
+
+  announce.completedSince += newlyDoneIds.length;
+  announce.pendingDoneIds.push(...newlyDoneIds);
+
+  const decision = shouldAnnounce({
+    everyDone: announce.everyDone,
+    doneCount: announce.completedSince,
+    changed: true
+  });
+
+  if (!decision.completion) {
+    return null;
+  }
+
+  const pendingDoneIds = announce.pendingDoneIds;
+  announce.completedSince = 0;
+  announce.pendingDoneIds = [];
+
+  return pendingDoneIds;
+}
+
 function init() {
   const config = readConfig();
   const state = buildState(config);
@@ -2725,29 +2750,10 @@ function init() {
     playCompletionChime(state, newlyDoneIds);
   });
   state.onBeadsCompleted((newlyDoneIds) => {
-    if (!state.announce.enabled || !state.announce.supported) {
-      return;
+    const newlyDoneIdsToAnnounce = takeCompletionAnnouncement(state.announce, newlyDoneIds);
+    if (newlyDoneIdsToAnnounce !== null) {
+      void speakAnnouncement(state, { completion: true, newlyDoneIds: newlyDoneIdsToAnnounce });
     }
-
-    state.announce.completedSince += newlyDoneIds.length;
-    state.announce.pendingDoneIds.push(...newlyDoneIds);
-
-    const decision = shouldAnnounce({
-      everyDone: state.announce.everyDone,
-      doneCount: state.announce.completedSince,
-      changed: true
-    });
-
-    if (!decision.completion) {
-      return;
-    }
-
-    void speakAnnouncement(state, {
-      completion: true,
-      newlyDoneIds: state.announce.pendingDoneIds
-    });
-    state.announce.completedSince = 0;
-    state.announce.pendingDoneIds = [];
   });
 
   refresh(state, { manual: false }).catch((error) => {
@@ -2806,6 +2812,7 @@ if (typeof globalThis !== "undefined") {
     snapshotSignature,
     shouldRebuildGrid,
     shouldAnnounce,
+    takeCompletionAnnouncement,
     summarizeOrchestrator,
     snapshotIssues
   };

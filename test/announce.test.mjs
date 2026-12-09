@@ -82,3 +82,30 @@ test("mergeAnnounceConfig applies defaults, local storage override, and string t
     }
   );
 });
+
+test("takeCompletionAnnouncement batches completed beads until everyDone, then hands them over and resets", () => {
+  const { takeCompletionAnnouncement } = globalThis.BMC_PANEL_HELPERS;
+  const announce = { enabled: true, supported: true, everyDone: 3, completedSince: 0, pendingDoneIds: [] };
+
+  assert.equal(takeCompletionAnnouncement(announce, ["a", "b"]), null);
+  assert.equal(announce.completedSince, 2);
+  assert.deepEqual(announce.pendingDoneIds, ["a", "b"]);
+
+  assert.deepEqual(takeCompletionAnnouncement(announce, ["c"]), ["a", "b", "c"]);
+  assert.equal(announce.completedSince, 0);
+  assert.deepEqual(announce.pendingDoneIds, []);
+});
+
+test("takeCompletionAnnouncement does nothing when announcements are off, unsupported or everyDone is 0", () => {
+  const { takeCompletionAnnouncement } = globalThis.BMC_PANEL_HELPERS;
+  for (const patch of [{ enabled: false }, { supported: false }, { everyDone: 0 }]) {
+    const announce = { enabled: true, supported: true, everyDone: 1, completedSince: 0, pendingDoneIds: [], ...patch };
+    assert.equal(takeCompletionAnnouncement(announce, ["x"]), null);
+    if (patch.everyDone === 0) {
+      assert.equal(announce.completedSince, 1);
+    } else {
+      assert.equal(announce.completedSince, 0);
+      assert.deepEqual(announce.pendingDoneIds, []);
+    }
+  }
+});
