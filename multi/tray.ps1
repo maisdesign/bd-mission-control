@@ -175,7 +175,8 @@ function Invoke-Poll {
   $wc.Add_DownloadStringCompleted({
     param($sender, $e)
     try {
-      if ($e.Cancelled) {
+      $late = ($script:inFlightSince -and ([DateTime]::UtcNow - $script:inFlightSince).TotalMilliseconds -ge 60000)
+      if ($e.Cancelled -or $late) {
         $script:state = $null
         $script:loading = $false
         $script:lastError = 'errore /api/state (timeout 60 s)'
@@ -191,6 +192,7 @@ function Invoke-Poll {
 
         if ($webEx -and $webEx.Response -is [System.Net.HttpWebResponse]) {
           $code = [int]$webEx.Response.StatusCode
+          try { $webEx.Response.Close() } catch {}
           $script:state = $null
           $script:loading = $false
           $script:lastError = "errore /api/state (HTTP $code)"
@@ -221,7 +223,8 @@ function Invoke-Poll {
       try {
         if ($null -ne $e.Result -and $e.Result.Trim().Length -gt 0) {
           $parsed = $e.Result | ConvertFrom-Json
-          if ($null -ne $parsed) { $jsonOk = $true }
+          # Solo la risposta del server di Mission Control: un oggetto con l'array projects.
+          if ($null -ne $parsed -and $parsed -isnot [System.Array] -and $parsed.PSObject.Properties['projects'] -and $parsed.projects -is [System.Array]) { $jsonOk = $true }
         }
       } catch {
         $jsonOk = $false
@@ -230,7 +233,7 @@ function Invoke-Poll {
       if (-not $jsonOk) {
         $script:state = $null
         $script:loading = $false
-        $script:lastError = 'errore /api/state (JSON non valido)'
+        $script:lastError = 'errore /api/state (risposta non valida)'
         $tray.Icon = $downIcon
         $t = "Mission Control - $($script:lastError)"
         $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
