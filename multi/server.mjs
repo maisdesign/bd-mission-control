@@ -185,14 +185,29 @@ async function discoverProjects() {
   const excluded = new Set((CFG.scanExclude || []).map(normPath));
   const found = [];
   async function walk(dir, depth) {
-    if (excluded.has(normPath(dir))) return;
+    const normDir = normPath(dir);
+    const isExcludedRoot = depth === 0 && excluded.has(normDir);
+
+    // Rule 3: Skip entirely if an excluded root lies strictly inside another scan root
+    if (isExcludedRoot) {
+      for (const root of CFG.scanRoots) {
+        const normRoot = normPath(root);
+        const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+        if (normDir !== normRoot && normDir.startsWith(prefix)) return;
+      }
+    }
+
+    // Rule 1: Skip entirely if a folder below a scan root is excluded
+    if (excluded.has(normDir) && depth !== 0) return;
+
     const beads = path.join(dir, ".beads");
     if (fs.existsSync(path.join(beads, "embeddeddolt")) || fs.existsSync(path.join(beads, "dolt"))) {
       let isWorktree = false;
       try { isWorktree = fs.statSync(path.join(dir, ".git")).isFile(); } catch { }
-      if (!isWorktree) found.push(dir);
-      return;
+      if (!isWorktree && !isExcludedRoot) found.push(dir);
+      if (!isExcludedRoot) return; // Rule C: Return after pushing for non-excluded folders with a tracker
     }
+
     if (depth >= CFG.scanDepth) return;
     let entries = [];
     try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
@@ -200,7 +215,18 @@ async function discoverProjects() {
       .map((e) => walk(path.join(dir, e.name), depth + 1)));
   }
   for (const r of CFG.scanRoots) await walk(path.resolve(r), 0);
-  scanCache = { at: Date.now(), roots: found.sort() };
+
+  // Deduplicate found entries by dedupKey
+  const seen = new Set();
+  const dedupKey = process.platform === "win32" ? normPath : (p) => path.resolve(p);
+  const uniqueFound = found.filter((f) => {
+    const k = dedupKey(f);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+
+  scanCache = { at: Date.now(), roots: uniqueFound.sort() };
   return scanCache.roots;
 }
 
