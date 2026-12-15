@@ -27,18 +27,33 @@ $script:prevWaiting = @{}   # chiave sessione -> $true
 $script:firstPoll = $true
 $script:summary = $null
 
-# Vivo = risponde la pagina statica "/"; /api/state all'avvio a freddo con molti progetti puo' impiegare vari secondi.
-function Test-Server {
+# Vivo = la porta accetta connessioni entro 250 ms (sonda breve: niente attese di 2 s sul thread dell'interfaccia).
+function Test-Port {
+  $client = New-Object System.Net.Sockets.TcpClient
   try {
-    $r = Invoke-WebRequest -Uri "$base/" -UseBasicParsing -TimeoutSec 2
-    return ($r.Content -is [string] -and $r.Content.Contains('<title>Mission Control</title>'))
-  } catch { return $false }
+    $connection = $client.BeginConnect("127.0.0.1", $Port, $null, $null)
+    $success = $false
+    $wait = $connection.AsyncWaitHandle.WaitOne(250)
+    if ($wait -and $client.Connected) {
+      $client.EndConnect($connection)
+      $success = $true
+    }
+    return $success
+  } catch {
+    return $false
+  } finally {
+    $client.Close()
+  }
 }
+
 function Start-Server {
-  if (Test-Server) { return }
+  # Finestra di avvio anche se il server l'ha appena lanciato start-mission-control.cmd: il primo /api/state
+  # a freddo puo' essere lento. La chiude il primo poll valido.
+  $script:startWatch = [System.Diagnostics.Stopwatch]::StartNew()
+  if (Test-Port) { return }
   Start-Process -WindowStyle Hidden -FilePath node -ArgumentList ('"' + (Join-Path $here 'server.mjs') + '"') -WorkingDirectory $here
-  for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 300; if (Test-Server) { break } }
 }
+
 function Open-Panel([string]$slug) {
   $url = "$base/"
   if ($slug) { $url += '#' + [Uri]::EscapeDataString($slug) }
@@ -161,22 +176,92 @@ function Update-Summary {
 }
 
 # --- Polling ------------------------------------------------------------------
+# Stato valido = quello che manda getState() di server.mjs, non un JSON qualsiasi.
+function Test-StateShape($o) {
+  if ($null -eq $o -or $o -is [System.Array]) { return $false }
+  if ($o.PSObject.Properties['generatedAt'].Value -isnot [string]) { return $false }
+  if ($o.PSObject.Properties['hideSessions'].Value -isnot [bool]) { return $false }
+  if ($o.PSObject.Properties['projects'].Value -isnot [System.Array]) { return $false }
+  foreach ($p in $o.projects) {
+    if ($p -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $slug = $p.PSObject.Properties['slug'].Value
+    if ($slug -isnot [string] -or $slug -eq '') { return $false }
+    if ($p.PSObject.Properties['label'].Value -isnot [string]) { return $false }
+    if ($p.PSObject.Properties['hasBeads'].Value -isnot [bool]) { return $false }
+    $sessions = $p.PSObject.Properties['sessions'].Value
+    if ($sessions -isnot [System.Array]) { return $false }
+    foreach ($s in $sessions) {
+      if ($s -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+      # name e status devono esserci (il server li valorizza sempre); il tipo non si controlla, cosi' una sessione anomala non scarta tutto lo stato.
+      if ($null -eq $s.PSObject.Properties['name'] -or $null -eq $s.PSObject.Properties['status']) { return $false }
+    }
+    # counts e source ci sono sempre; valgono null nei progetti senza Beads.
+    if ($null -eq $p.PSObject.Properties['counts'] -or $null -eq $p.PSObject.Properties['source']) { return $false }
+    if ($null -ne $p.counts -and $p.counts -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    if ($null -ne $p.source -and $p.source -isnot [string]) { return $false }
+  }
+  return $true
+}
+
+function Test-Starting {
+  if ($script:startWatch -ne $null -and $script:startWatch.ElapsedMilliseconds -lt 90000) {
+    $script:state = $null
+    $script:loading = $true
+    $script:lastError = $null
+    $tray.Icon = $baseIcon
+    $tray.Text = 'Mission Control - avvio del server...'
+    return $true
+  }
+  if ($script:startWatch -ne $null) {
+    $script:startWatch = $null
+  }
+  return $false
+}
+
 $script:inFlight = $null
-$script:inFlightSince = $null
+$script:inFlightWatch = $null
 $script:deadline = $null
 $script:loading = $false
 $script:lastError = $null
+$script:startWatch = $null
+
+# Finestra di avvio scaduta mentre una richiesta e' ancora in corso: il limite dei 90 s vale comunque.
+# La chiamano Invoke-Poll e un timer proprio, cosi' non dipende da -PollMs.
+function Close-StartWindow {
+  if ($script:startWatch -and $script:startWatch.ElapsedMilliseconds -ge 90000) {
+    $script:startWatch = $null
+    if ($script:loading) {
+      $script:loading = $false
+      $script:state = $null
+      $script:lastError = 'avvio del server non riuscito (90 s)'
+      $tray.Icon = $downIcon
+      $t = "Mission Control - $($script:lastError)"
+      $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
+      Update-Summary
+    }
+  }
+}
 
 function Invoke-Poll {
+  Close-StartWindow
+  # Durante l'avvio si riprova almeno ogni 5 s, anche con -PollMs alto.
+  $want = $PollMs
+  if ($script:startWatch) { $want = [Math]::Min($PollMs, 5000) }
+  if ($timer -and $timer.Interval -ne $want) { $timer.Interval = $want }
   if ($script:inFlight) { return }
 
   $wc = New-Object System.Net.WebClient
   $wc.Encoding = [System.Text.Encoding]::UTF8
   $wc.Add_DownloadStringCompleted({
     param($sender, $e)
+    $webEx = $null
+    if ($e.Error -is [System.Net.WebException]) { $webEx = $e.Error }
+    elseif ($e.Error -and $e.Error.InnerException -is [System.Net.WebException]) { $webEx = $e.Error.InnerException }
+
     try {
-      $late = ($script:inFlightSince -and ([DateTime]::UtcNow - $script:inFlightSince).TotalMilliseconds -ge 60000)
+      $late = ($script:inFlightWatch -and $script:inFlightWatch.ElapsedMilliseconds -ge 60000)
       if ($e.Cancelled -or $late) {
+        if (Test-Starting) { return }
         $script:state = $null
         $script:loading = $false
         $script:lastError = 'errore /api/state (timeout 60 s)'
@@ -185,14 +270,11 @@ function Invoke-Poll {
         $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
         return
       }
-      if ($null -ne $e.Error) {
-        $webEx = $null
-        if ($e.Error -is [System.Net.WebException]) { $webEx = $e.Error }
-        elseif ($e.Error -and $e.Error.InnerException -is [System.Net.WebException]) { $webEx = $e.Error.InnerException }
 
+      if ($null -ne $e.Error) {
+        if (Test-Starting) { return }
         if ($webEx -and $webEx.Response -is [System.Net.HttpWebResponse]) {
           $code = [int]$webEx.Response.StatusCode
-          try { $webEx.Response.Close() } catch {}
           $script:state = $null
           $script:loading = $false
           $script:lastError = "errore /api/state (HTTP $code)"
@@ -200,7 +282,7 @@ function Invoke-Poll {
           $t = "Mission Control - $($script:lastError)"
           $tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length))
         } else {
-          if (Test-Server) {
+          if (Test-Port) {
             $script:state = $null
             $script:loading = $false
             $script:lastError = 'errore /api/state (connessione interrotta)'
@@ -223,14 +305,14 @@ function Invoke-Poll {
       try {
         if ($null -ne $e.Result -and $e.Result.Trim().Length -gt 0) {
           $parsed = $e.Result | ConvertFrom-Json
-          # Solo la risposta del server di Mission Control: un oggetto con l'array projects.
-          if ($null -ne $parsed -and $parsed -isnot [System.Array] -and $parsed.PSObject.Properties['projects'] -and $parsed.projects -is [System.Array]) { $jsonOk = $true }
+          if (Test-StateShape $parsed) { $jsonOk = $true }
         }
       } catch {
         $jsonOk = $false
       }
 
       if (-not $jsonOk) {
+        if (Test-Starting) { return }
         $script:state = $null
         $script:loading = $false
         $script:lastError = 'errore /api/state (risposta non valida)'
@@ -240,9 +322,11 @@ function Invoke-Poll {
         return
       }
 
+      # Success path
       $script:state = $parsed
       $script:loading = $false
       $script:lastError = $null
+      if ($script:startWatch -ne $null) { $script:startWatch = $null }
 
       $now = @{}
       $fresh = @()
@@ -269,31 +353,34 @@ function Invoke-Poll {
       }
       $script:firstPoll = $false
     } finally {
+      if ($webEx -and $webEx.Response -is [System.Net.HttpWebResponse]) {
+        try { $webEx.Response.Close() } catch {}
+      }
       if ($script:deadline) { try { $script:deadline.Stop(); $script:deadline.Dispose() } catch {}; $script:deadline = $null }
       try { if ($sender) { $sender.Dispose() } } catch {}
       $script:inFlight = $null
-      $script:inFlightSince = $null
+      $script:inFlightWatch = $null
       Update-Summary
     }
   })
 
-  $script:inFlight = $wc
-  $script:inFlightSince = [DateTime]::UtcNow
-  $script:deadline = New-Object System.Windows.Forms.Timer
-  $script:deadline.Interval = 60000
-  $script:deadline.Add_Tick({
-    try { $this.Stop(); $this.Dispose() } catch {}
-    $script:deadline = $null
-    if ($script:inFlight) { try { $script:inFlight.CancelAsync() } catch {} }
-  })
-  $script:deadline.Start()
   try {
+    $script:inFlight = $wc
+    $script:inFlightWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $script:deadline = New-Object System.Windows.Forms.Timer
+    $script:deadline.Interval = 60000
+    $script:deadline.Add_Tick({
+      try { $this.Stop(); $this.Dispose() } catch {}
+      $script:deadline = $null
+      if ($script:inFlight) { try { $script:inFlight.CancelAsync() } catch {} }
+    })
+    $script:deadline.Start()
     $wc.DownloadStringAsync([Uri]"$base/api/state")
   } catch {
     if ($script:deadline) { try { $script:deadline.Stop(); $script:deadline.Dispose() } catch {}; $script:deadline = $null }
     try { $wc.Dispose() } catch {}
     $script:inFlight = $null
-    $script:inFlightSince = $null
+    $script:inFlightWatch = $null
     $script:state = $null
     $script:loading = $false
     $script:lastError = 'errore /api/state (avvio richiesta fallito)'
@@ -319,7 +406,22 @@ $menu.Items.Add('Esci (il server resta attivo)').Add_Click({ [System.Windows.For
 $menu.Items.Add('Esci e ferma il server').Add_Click({
     try {
       $line = netstat -ano -p tcp | Select-String "127\.0\.0\.1:$Port\s+\S+\s+LISTENING" | Select-Object -First 1
-      if ($line) { Stop-Process -Id ([int](($line.Line -split '\s+')[-1])) -Force }
+      # Solo Mission Control: il processo in ascolto e' node e la porta serve davvero la pagina di Mission Control
+      # (controllo al momento del clic, valido comunque sia stato avviato il server). Mai un processo estraneo.
+      if ($line) {
+        $ownerPid = [int](($line.Line -split '\s+')[-1])
+        $owner = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+        $isMc = $false
+        if ($owner -and $owner.ProcessName -eq 'node') {
+          try {
+            $r = Invoke-WebRequest -Uri "$base/" -UseBasicParsing -TimeoutSec 2
+            $isMc = ($r.Content -is [string] -and $r.Content.Contains('<title>Mission Control</title>'))
+          } catch { $isMc = $false }
+        }
+        # Il proprietario della porta deve essere ancora lo stesso dopo il controllo HTTP.
+        $again = netstat -ano -p tcp | Select-String "127\.0\.0\.1:$Port\s+\S+\s+LISTENING" | Select-Object -First 1
+        if ($isMc -and $again -and [int](($again.Line -split '\s+')[-1]) -eq $ownerPid) { Stop-Process -Id $ownerPid -Force }
+      }
     } catch {}
     [System.Windows.Forms.Application]::Exit()
   }) | Out-Null
@@ -340,9 +442,14 @@ $initTimer = New-Object System.Windows.Forms.Timer
 $initTimer.Interval = 100
 $initTimer.Add_Tick({ $this.Stop(); $this.Dispose(); Invoke-Poll })
 $initTimer.Start()
+$startTimer = New-Object System.Windows.Forms.Timer
+$startTimer.Interval = 90500
+$startTimer.Add_Tick({ $this.Stop(); Close-StartWindow })
+$startTimer.Start()
 try { [System.Windows.Forms.Application]::Run() }
 finally {
   try { $initTimer.Stop(); $initTimer.Dispose() } catch {}
+  try { $startTimer.Stop(); $startTimer.Dispose() } catch {}
   if ($script:deadline) { try { $script:deadline.Stop(); $script:deadline.Dispose() } catch {}; $script:deadline = $null }
   $timer.Stop()
   if ($script:inFlight) { try { $script:inFlight.CancelAsync(); $script:inFlight.Dispose() } catch {} }
