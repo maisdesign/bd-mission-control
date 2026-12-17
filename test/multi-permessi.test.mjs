@@ -174,7 +174,7 @@ test('permessi: chiave sbagliata sull\'hook = nessuna decisione', async (t) => {
   assert.equal(r.status, 403);
 });
 
-test('permessi: ExitPlanMode e AskUserQuestion malformata restano al terminale', async (t) => {
+test('permessi: ExitPlanMode e AskUserQuestion malformata restano al terminale', { timeout: 15000 }, async (t) => {
   const { port, env } = await startServer(t);
   assert.deepEqual(await runHook(port, env, askInput('ExitPlanMode', {})), { code: 0, out: '' });
   assert.deepEqual(await runHook(port, env, askInput('AskUserQuestion', { questions: [] })), { code: 0, out: '' });
@@ -338,7 +338,7 @@ test('permessi: si approva solo cio\' che si vede (tutti i parametri, niente app
   assert.equal(JSON.parse((await h2).out).hookSpecificOutput.decision.behavior, 'deny');
 });
 
-test('permessi: domande uguali, __proto__ o etichette troppo lunghe restano al terminale', async (t) => {
+test('permessi: domande uguali, __proto__ o etichette troppo lunghe restano al terminale', { timeout: 15000 }, async (t) => {
   const { port, env } = await startServer(t);
   const o = [{ label: 'A', description: '' }];
   const bad = [
@@ -395,10 +395,14 @@ test('permessi: la decisione deve essere firmata dal server per quella richiesta
   assert.ok(!seen.join('').includes(hookKey), 'la chiave dell\'hook non viaggia');
 });
 
-test('permessi: richieste di un progetto escluso non arrivano al pannello', async (t) => {
-  const cwd = join(tmpdir(), 'ProgettoProva');
-  const { port, env } = await startServer(t, { scanExclude: [cwd] });
-  assert.deepEqual(await runHook(port, env, askInput()), { code: 0, out: '' });
+test('permessi: richieste di un progetto escluso non arrivano al pannello', { timeout: 15000 }, async (t) => {
+  // Un progetto vero (con .beads): una cartella inesistente verrebbe risolta sul primo tracker sopra di lei.
+  const proj = await mkdtemp(join(tmpdir(), 'bmc-perm-escluso-'));
+  t.after(() => rm(proj, { recursive: true, force: true }));
+  await mkdir(join(proj, '.beads'));
+  await mkdir(join(proj, 'sotto'));
+  const { port, env } = await startServer(t, { scanExclude: [proj] });
+  assert.deepEqual(await runHook(port, env, { ...askInput(), cwd: join(proj, 'sotto') }), { code: 0, out: '' });
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
 });
 
@@ -466,7 +470,7 @@ test('permessi: la scheda porta profilo e percorso; due sessioni con lo stesso i
   await hook;
 });
 
-test('permessi: una domanda oltre il limite complessivo resta al terminale', async (t) => {
+test('permessi: una domanda oltre il limite complessivo resta al terminale', { timeout: 15000 }, async (t) => {
   const { port, env } = await startServer(t);
   const opt = (n) => ({ label: `O${n}`, description: 'd'.repeat(1900) });
   const questions = [1, 2, 3, 4].map((q) => ({ question: `Domanda ${q}?`, options: [1, 2, 3].map(opt) }));
@@ -474,7 +478,7 @@ test('permessi: una domanda oltre il limite complessivo resta al terminale', asy
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
 });
 
-test('permessi: una domanda con campi non mostrati (preview) resta al terminale', async (t) => {
+test('permessi: una domanda con campi non mostrati (preview) resta al terminale', { timeout: 15000 }, async (t) => {
   const { port, env } = await startServer(t);
   const input = { questions: [{ question: 'Quale?', options: [{ label: 'A', description: '', preview: 'codice nascosto' }] }] };
   assert.deepEqual(await runHook(port, env, askInput('AskUserQuestion', input)), { code: 0, out: '' });
