@@ -473,3 +473,26 @@ test('permessi: una domanda oltre il limite complessivo resta al terminale', asy
   assert.deepEqual(await runHook(port, env, askInput('AskUserQuestion', { questions })), { code: 0, out: '' });
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
 });
+
+test('permessi: una domanda con campi non mostrati (preview) resta al terminale', async (t) => {
+  const { port, env } = await startServer(t);
+  const input = { questions: [{ question: 'Quale?', options: [{ label: 'A', description: '', preview: 'codice nascosto' }] }] };
+  assert.deepEqual(await runHook(port, env, askInput('AskUserQuestion', input)), { code: 0, out: '' });
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
+});
+
+test('permessi: un secondo file con lo stesso id comparso dopo blocca la chiusura automatica', async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const w = (pid, status) => writeFile(join(sessions, `${pid}.json`), JSON.stringify({ pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Una', status }));
+  await w(6001, 'waiting');
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].session, 'Una');
+  await new Promise((s) => setTimeout(s, 1500));
+  await w(6002, 'busy');
+  await w(6001, 'busy');
+  await new Promise((s) => setTimeout(s, 3000));
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1);
+  await decide(port, d.items[0].id, d.token, 'deny');
+  await hook;
+});

@@ -447,9 +447,10 @@
       const items = new Map(permItems.map((i) => [i.id, i]));
       for (const [id, el] of keep) if (!items.has(id)) { el.remove(); keep.delete(id); }
       if (!permItems.length) permEl.querySelectorAll(".perm").forEach((el) => el.remove());
+      // Solo le schede nuove si aggiungono in fondo: quelle presenti non si spostano (non perdono il focus).
       for (const i of permItems) {
-        let el = keep.get(i.id);
-        if (!el) { el = document.createElement("article"); el.className = "perm"; el.dataset.id = i.id; el.innerHTML = permCard(i); }
+        if (keep.has(i.id)) continue;
+        const el = document.createElement("article"); el.className = "perm"; el.dataset.id = i.id; el.innerHTML = permCard(i);
         permEl.appendChild(el);
       }
       permById = items;

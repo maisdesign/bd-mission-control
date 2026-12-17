@@ -590,6 +590,8 @@ function describeInput(tool, input) {
 function parseQuestions(input) {
   const qs = input && Array.isArray(input.questions) ? input.questions : null;
   if (!qs || !qs.length || qs.length > 4) return null;
+  // Limite sul contenuto originale, non su quello ricostruito.
+  if (JSON.stringify(qs).length > PERM_MAX_DETAIL) return null;
   const seen = new Set();
   const out = [];
   const str = (v, max) => typeof v === "string" && v.length <= max;
@@ -602,6 +604,8 @@ function parseQuestions(input) {
     for (const o of q.options) {
       if (!o || !str(o.label, 500) || !o.label.trim() || labels.has(o.label)) return null;
       if (o.description !== undefined && !str(o.description, 2000)) return null;
+      // Campi che la pagina non mostra (es. preview con codice): non si risponde senza vederli.
+      if (Object.keys(o).some((k) => k !== "label" && k !== "description" && o[k] !== undefined && o[k] !== null && o[k] !== "")) return null;
       labels.add(o.label);
       options.push({ label: o.label, description: o.description || "" });
     }
@@ -704,7 +708,9 @@ function watchPending() {
         const w = p.watch;
         if (!w) continue;
         if (perSession.get(w.sessionId) > 1) { w.notWaiting = 0; continue; }
-        const s = sessions.find((x) => x.sessionId === w.sessionId && Number(x.pid) === Number(w.pid) && x.profile === w.profile);
+        // Univocita' anche qui: piu' file con lo stesso id (anche comparsi dopo) = nessuna chiusura automatica.
+        const same = sessions.filter((x) => x.sessionId === w.sessionId);
+        const s = same.length === 1 && Number(same[0].pid) === Number(w.pid) && same[0].profile === w.profile ? same[0] : null;
         if (!s) { w.notWaiting = 0; continue; }
         if (s.status === "waiting") { w.seenWaiting = true; w.notWaiting = 0; }
         else if (["busy", "idle", "shell"].includes(s.status)) { if (w.seenWaiting && ++w.notWaiting >= 2) p.end(null); }
