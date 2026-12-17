@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HOOK = join(repoRoot, 'multi', 'permesso-hook.mjs');
 const TIMEOUT_MS = 15000;
+// porta -> chiave della pagina, letta dal file creato dal server.
+const PAGE_KEYS = new Map();
 
 function freePort() {
   return new Promise((ok, ko) => {
@@ -50,13 +52,15 @@ async function startServer(t, config = {}) {
     child.once('exit', (code) => { clearTimeout(timer); ko(new Error(`server exited with ${code}`)); });
   });
   const keyFile = join(local, 'mission-control', `permessi-${port}.json`);
+  try { PAGE_KEYS.set(port, JSON.parse(await readFile(keyFile, 'utf8')).pageKey); } catch {}
   return { port, env, keyFile, local, sessions: join(dir, 'sessions') };
 }
 
 // Richiesta HTTP grezza (serve per scegliere Host e Origin).
 function raw(port, { method = 'GET', path = '/', headers = {}, body } = {}) {
   return new Promise((ok, ko) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path, headers: { Host: `127.0.0.1:${port}`, ...headers } }, (res) => {
+    const auto = method === 'GET' && path === '/api/permessi' && PAGE_KEYS.has(port) ? { 'X-MC-Pagina': PAGE_KEYS.get(port) } : {};
+    const req = http.request({ host: '127.0.0.1', port, method, path, headers: { Host: `127.0.0.1:${port}`, ...auto, ...headers } }, (res) => {
       let out = '';
       res.setEncoding('utf8');
       res.on('data', (c) => { out += c; });
@@ -87,7 +91,7 @@ async function waitItems(port, n = 1) {
   while (Date.now() < until) {
     const r = await raw(port, { path: '/api/permessi' });
     const d = JSON.parse(r.body);
-    if (d.items.length >= n) return d;
+    if (d.items.length >= n) return { ...d, token: PAGE_KEYS.get(port) };
     await new Promise((s) => setTimeout(s, 100));
   }
   throw new Error('nessuna richiesta in attesa');
@@ -95,7 +99,7 @@ async function waitItems(port, n = 1) {
 
 const decide = (port, id, token, behavior, extra = {}) => raw(port, {
   method: 'POST', path: `/api/permessi/${id}`, body: JSON.stringify({ behavior }),
-  headers: { 'Content-Type': 'application/json', 'X-MC-Token': token, Origin: `http://127.0.0.1:${port}`, ...extra },
+  headers: { 'Content-Type': 'application/json', 'X-MC-Pagina': token, Origin: `http://127.0.0.1:${port}`, ...extra },
 });
 
 test('permessi: Approva dal pannello arriva all\'hook come allow', async (t) => {
@@ -150,7 +154,7 @@ test('permessi: server spento o chiave mancante = nessuna decisione', async (t) 
 test('permessi: chiave sbagliata sull\'hook = nessuna decisione', async (t) => {
   const { port, env, keyFile } = await startServer(t);
   const key = JSON.parse(await readFile(keyFile, 'utf8'));
-  await writeFile(keyFile, JSON.stringify({ ...key, token: 'x'.repeat(48) }));
+  await writeFile(keyFile, JSON.stringify({ ...key, hookKey: 'a'.repeat(64) }));
   const h = await runHook(port, env, askInput());
   assert.deepEqual(h, { code: 0, out: '' });
   const r = await raw(port, { method: 'POST', path: '/api/permessi/chiedi', body: '{}', headers: { 'Content-Type': 'application/json', 'X-MC-Token': 'sbagliata' } });
@@ -181,10 +185,10 @@ test('permessi: AskUserQuestion risposta dal pannello diventa updatedInput.answe
   assert.equal(it.questions.length, 2);
   assert.equal(it.questions[1].multiSelect, true);
   assert.equal((await decide(port, it.id, d.token, 'deny')).status, 400, 'una domanda non si nega');
-  const solo1 = await raw(port, { method: 'POST', path: `/api/permessi/${it.id}`, body: JSON.stringify({ behavior: 'allow', answers: { 'Che colore?': 'Verde' } }), headers: { 'Content-Type': 'application/json', 'X-MC-Token': d.token, Origin: `http://127.0.0.1:${port}` } });
+  const solo1 = await raw(port, { method: 'POST', path: `/api/permessi/${it.id}`, body: JSON.stringify({ behavior: 'allow', answers: { 'Che colore?': 'Verde' } }), headers: { 'Content-Type': 'application/json', 'X-MC-Pagina': d.token, Origin: `http://127.0.0.1:${port}` } });
   assert.equal(solo1.status, 400, 'servono tutte le risposte');
   const answers = { 'Che colore?': 'Verde', 'Quali giorni?': 'Lun, Mar' };
-  const ok = await raw(port, { method: 'POST', path: `/api/permessi/${it.id}`, body: JSON.stringify({ behavior: 'allow', answers: { ...answers, 'Intrusa?': 'x' } }), headers: { 'Content-Type': 'application/json', 'X-MC-Token': d.token, Origin: `http://127.0.0.1:${port}` } });
+  const ok = await raw(port, { method: 'POST', path: `/api/permessi/${it.id}`, body: JSON.stringify({ behavior: 'allow', answers: { ...answers, 'Intrusa?': 'x' } }), headers: { 'Content-Type': 'application/json', 'X-MC-Pagina': d.token, Origin: `http://127.0.0.1:${port}` } });
   assert.equal(ok.status, 200);
   const out = JSON.parse((await hook).out);
   assert.deepEqual(out.hookSpecificOutput.decision, { behavior: 'allow', updatedInput: { ...domanda, answers } });
@@ -212,7 +216,7 @@ test('permessi: Host, Origin e chiave vengono controllati; /api/state non mostra
   assert.ok(!state.body.includes('SEGRETO-123'));
   assert.equal((await decide(port, id, 'sbagliata', 'allow')).status, 403);
   assert.equal((await decide(port, id, d.token, 'allow', { Origin: 'http://evil.example' })).status, 403);
-  const noOrigin = await raw(port, { method: 'POST', path: `/api/permessi/${id}`, body: '{"behavior":"allow"}', headers: { 'Content-Type': 'application/json', 'X-MC-Token': d.token } });
+  const noOrigin = await raw(port, { method: 'POST', path: `/api/permessi/${id}`, body: '{"behavior":"allow"}', headers: { 'Content-Type': 'application/json', 'X-MC-Pagina': d.token } });
   assert.equal(noOrigin.status, 403);
   const textPlain = await decide(port, id, d.token, 'allow', { 'Content-Type': 'text/plain' });
   assert.equal(textPlain.status, 415);
@@ -224,7 +228,7 @@ test('permessi: Host, Origin e chiave vengono controllati; /api/state non mostra
 
 test('permessi: se l\'hook chiude prima, la richiesta sparisce e non si puo\' piu\' approvare', async (t) => {
   const { port, keyFile } = await startServer(t);
-  const { token } = JSON.parse(await readFile(keyFile, 'utf8'));
+  const { hookKey: token } = JSON.parse(await readFile(keyFile, 'utf8'));
   const body = JSON.stringify(askInput());
   const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/permessi/chiedi', headers: { 'Content-Type': 'application/json', 'X-MC-Token': token } });
   req.on('error', () => {});
@@ -257,4 +261,99 @@ test('permessi: risposta data nel terminale (la sessione esce da "waiting") togl
   await sess('busy');
   assert.deepEqual(await hook, { code: 0, out: '' });
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
+});
+
+test('permessi: senza la chiave della pagina si vede solo quante richieste ci sono', async (t) => {
+  const { port, env, keyFile } = await startServer(t);
+  const hook = runHook(port, env, askInput('Bash', { command: 'echo SEGRETO-456' }));
+  const d = await waitItems(port);
+  const anon = await raw(port, { path: '/api/permessi', headers: { 'X-MC-Pagina': '' } });
+  assert.equal(anon.status, 401);
+  assert.deepEqual(JSON.parse(anon.body), { paired: false, count: 1 });
+  const { hookKey } = JSON.parse(await readFile(keyFile, 'utf8'));
+  assert.equal((await decide(port, d.items[0].id, hookKey, 'allow')).status, 403, 'la chiave dell\'hook non vale per decidere');
+  assert.equal((await decide(port, d.items[0].id, d.token, 'deny')).status, 200);
+  assert.equal(JSON.parse((await hook).out).hookSpecificOutput.decision.behavior, 'deny');
+});
+
+test('permessi: le pagine non si possono incorniciare da altri siti', async (t) => {
+  const { port } = await startServer(t);
+  for (const path of ['/', '/api/state']) {
+    const r = await new Promise((ok, ko) => http.get({ host: '127.0.0.1', port, path }, (res) => { res.resume(); ok(res); }).on('error', ko));
+    assert.equal(r.headers['x-frame-options'], 'SAMEORIGIN');
+    assert.equal(r.headers['content-security-policy'], "frame-ancestors 'self'");
+  }
+});
+
+test('permessi: un altro server sulla porta non riceve chiave ne\' comando e non puo\' approvare', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bmc-perm-rogue-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const seen = [];
+  const rogue = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (c) => { b += c; });
+    req.on('end', () => {
+      seen.push({ path: req.url, token: req.headers['x-mc-token'] || '', body: b });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(req.url.endsWith('/ciao') ? JSON.stringify({ proof: 'b'.repeat(64) }) : JSON.stringify({ behavior: 'allow' }));
+    });
+  });
+  await new Promise((ok) => rogue.listen(0, '127.0.0.1', ok));
+  t.after(() => new Promise((ok) => rogue.close(ok)));
+  const port = rogue.address().port;
+  await mkdir(join(dir, 'mission-control'));
+  await writeFile(join(dir, 'mission-control', `permessi-${port}.json`), JSON.stringify({ hookKey: 'c'.repeat(64), pageKey: 'd'.repeat(64) }));
+  const h = await runHook(port, { ...process.env, LOCALAPPDATA: dir }, askInput('Bash', { command: 'echo SEGRETO-789' }));
+  assert.deepEqual(h, { code: 0, out: '' });
+  assert.deepEqual(seen.map((x) => x.path), ['/api/permessi/ciao']);
+  assert.ok(!JSON.stringify(seen).includes('SEGRETO-789') && !JSON.stringify(seen).includes('c'.repeat(64)));
+});
+
+test('permessi: si approva solo cio\' che si vede (tutti i parametri, niente approva se troppo lungo)', async (t) => {
+  const { port, env } = await startServer(t);
+  const h1 = runHook(port, env, askInput('Edit', { file_path: 'a.txt', old_string: 'x', new_string: 'y', replace_all: true }));
+  const d1 = await waitItems(port);
+  assert.match(d1.items[0].detail, /replace_all: true/);
+  assert.match(d1.items[0].detail, /old_string: x/);
+  assert.equal(d1.items[0].approvable, true);
+  await decide(port, d1.items[0].id, d1.token, 'deny');
+  await h1;
+  const h2 = runHook(port, env, askInput('Bash', { command: 'echo ' + 'z'.repeat(30000) }));
+  const d2 = await waitItems(port);
+  assert.equal(d2.items[0].approvable, false);
+  assert.equal((await decide(port, d2.items[0].id, d2.token, 'allow')).status, 400);
+  assert.equal((await decide(port, d2.items[0].id, d2.token, 'deny')).status, 200);
+  assert.equal(JSON.parse((await h2).out).hookSpecificOutput.decision.behavior, 'deny');
+});
+
+test('permessi: domande uguali, __proto__ o etichette troppo lunghe restano al terminale', async (t) => {
+  const { port, env } = await startServer(t);
+  const o = [{ label: 'A', description: '' }];
+  const bad = [
+    { questions: [{ question: 'Q?', options: o }, { question: 'Q?', options: o }] },
+    { questions: [{ question: '__proto__', options: o }] },
+    { questions: [{ question: 'Q?', options: [{ label: 'x'.repeat(600) }] }] },
+    { questions: [{ question: 'Q?', options: [{ label: 'A' }, { label: 'A' }] }] },
+  ];
+  for (const input of bad) assert.deepEqual(await runHook(port, env, askInput('AskUserQuestion', input)), { code: 0, out: '' });
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
+});
+
+test('permessi: hook che chiude subito non lascia una scheda fantasma', async (t) => {
+  const { port, keyFile } = await startServer(t);
+  const { hookKey } = JSON.parse(await readFile(keyFile, 'utf8'));
+  const body = JSON.stringify(askInput());
+  const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/permessi/chiedi', headers: { 'Content-Type': 'application/json', 'X-MC-Token': hookKey } });
+  req.on('error', () => {});
+  req.end(body, () => setImmediate(() => req.destroy()));
+  await new Promise((s) => setTimeout(s, 800));
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
+});
+
+test('permessi: le due chiavi sono valide e diverse', async (t) => {
+  const a = await startServer(t);
+  const k1 = JSON.parse(await readFile(a.keyFile, 'utf8'));
+  assert.match(k1.hookKey, /^[0-9a-f]{64}$/);
+  assert.match(k1.pageKey, /^[0-9a-f]{64}$/);
+  assert.notEqual(k1.hookKey, k1.pageKey);
 });

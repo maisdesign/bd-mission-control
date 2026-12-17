@@ -128,6 +128,7 @@
   .perm .opt span { display: flex; flex-direction: column; }
   .perm .opt small, .perm legend small { color: var(--muted); font-size: 12px; }
   .perm .altro { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.35); color: var(--text); }
+  .perm-note { font-size: 13px; color: var(--amber); }
   .perm .left { color: var(--muted); font-family: var(--mono); font-size: 11px; margin-left: auto; }
 </style>
 </head>
@@ -149,6 +150,15 @@
 </main>
 <script>
 (() => {
+  // Abbinamento per le approvazioni (bmc-kve): il menu dell'icona apre #chiave=<chiave della pagina>.
+  // La chiave resta in questo browser e l'ancora si toglie subito (non resta nella barra degli indirizzi).
+  {
+    const m = /^#chiave=([0-9a-f]{64})$/.exec(location.hash);
+    if (m) {
+      try { localStorage.setItem("mc-pagina", m[1]); } catch {}
+      try { history.replaceState(null, "", location.pathname + location.search); } catch {}
+    }
+  }
   const POLL_MS = 5000;
   const STATUS_LABEL = { busy: "al lavoro", waiting: "attende input", shell: "shell in corso", idle: "inattiva", unknown: "?" };
   const STATUS_RANK = { waiting: 4, busy: 3, shell: 2, idle: 1, unknown: 0 };
@@ -387,7 +397,8 @@
   // --- Richieste di permesso delle sessioni (bmc-kve) ---
   // Il server le espone solo a 127.0.0.1/localhost; aperta da un altro indirizzo la pagina riceve 403 e smette.
   const permEl = document.getElementById("permessi");
-  let permToken = "", permItems = [], permSkew = 0, permKey = "", permTimer = null, permById = new Map();
+  let permItems = [], permSkew = 0, permKey = "", permTimer = null, permById = new Map(), permUnpaired = 0;
+  const pageKey = () => { try { return localStorage.getItem("mc-pagina") || ""; } catch { return ""; } };
   function setTitle() {
     const waiting = state ? state.projects.filter((p) => topStatus(p) === "waiting").length : 0;
     const t = permItems.length ? `[${permItems.length} permessi] ` : "";
@@ -395,11 +406,12 @@
   }
   async function pollPerm() {
     try {
-      const r = await fetch("/api/permessi", { cache: "no-store" });
-      if (r.status === 403 || r.status === 404) { clearInterval(permTimer); permItems = []; renderPerm(); return; }
+      const r = await fetch("/api/permessi", { cache: "no-store", headers: { "X-MC-Pagina": pageKey() } });
+      if (r.status === 403 || r.status === 404) { clearInterval(permTimer); permItems = []; permUnpaired = 0; renderPerm(); return; }
+      if (r.status === 401) { permItems = []; permUnpaired = Number((await r.json()).count) || 0; renderPerm(); return; }
       if (!r.ok) throw new Error(r.status);
       const d = await r.json();
-      permToken = d.token; permItems = d.items || []; permSkew = Date.now() - d.now;
+      permItems = d.items || []; permSkew = Date.now() - d.now; permUnpaired = 0;
     } catch (e) { console.warn("permessi", e); permItems = []; }
     renderPerm();
   }
@@ -407,7 +419,7 @@
     const head = `<div class="ph"><b>${esc(i.session || "sessione")}</b><span>${esc(i.project)}</span>${i.kind === "domanda" ? "<span>fa una domanda</span>" : `<span>chiede <code>${esc(i.tool)}</code></span>`}${i.description ? `<span>${esc(i.description)}</span>` : ""}<span class="left" data-until="${Number(i.until) || 0}"></span></div>`;
     if (i.kind !== "domanda") {
       return `${head}<pre>${esc(i.detail)}</pre>
-        <div class="pa"><button type="button" class="ok" data-b="allow">Approva</button><button type="button" class="no" data-b="deny">Nega</button><button type="button" class="term" data-b="terminale">Rispondi nel terminale</button><span class="pmsg"></span></div>`;
+        <div class="pa">${i.approvable === false ? "" : '<button type="button" class="ok" data-b="allow">Approva</button>'}<button type="button" class="no" data-b="deny">Nega</button><button type="button" class="term" data-b="terminale">Rispondi nel terminale</button><span class="pmsg"></span></div>`;
     }
     const qs = (i.questions || []).map((q, qi) => {
       const type = q.multiSelect ? "checkbox" : "radio";
@@ -418,7 +430,12 @@
     return `${head}${qs}<div class="pa"><button type="button" class="ok" data-b="allow">Invia risposte</button><button type="button" class="term" data-b="terminale">Rispondi nel terminale</button><span class="pmsg"></span></div>`;
   }
   function renderPerm() {
-    permEl.classList.toggle("on", permItems.length > 0);
+    permEl.classList.toggle("on", permItems.length > 0 || permUnpaired > 0);
+    let note = permEl.querySelector(".perm-note");
+    if (permUnpaired) {
+      if (!note) { note = document.createElement("div"); note.className = "perm-note"; permEl.prepend(note); }
+      note.textContent = `${permUnpaired} richiest${permUnpaired === 1 ? "a" : "e"} di permesso in attesa. Per rispondere da qui abilita questo browser dal menu dell'icona: "Abilita approvazioni in questo browser".`;
+    } else if (note) note.remove();
     const key = permItems.map((i) => i.id).join(",");
     if (key !== permKey) {
       permKey = key;
@@ -426,6 +443,7 @@
       const keep = new Map([...permEl.querySelectorAll(".perm")].map((el) => [el.dataset.id, el]));
       const items = new Map(permItems.map((i) => [i.id, i]));
       for (const [id, el] of keep) if (!items.has(id)) { el.remove(); keep.delete(id); }
+      if (!permItems.length) permEl.querySelectorAll(".perm").forEach((el) => el.remove());
       for (const i of permItems) {
         let el = keep.get(i.id);
         if (!el) { el = document.createElement("article"); el.className = "perm"; el.dataset.id = i.id; el.innerHTML = permCard(i); }
@@ -443,17 +461,25 @@
     }
   }
   function collectAnswers(card, item) {
-    const answers = {};
+    const answers = Object.create(null);
     for (const fs of card.querySelectorAll("fieldset.q")) {
       const q = item.questions[Number(fs.dataset.qi)];
       const picked = [...fs.querySelectorAll("input:checked")].map((x) => q.options[Number(x.value)].label);
       const altro = fs.querySelector(".altro").value.trim();
+      // Selezione singola: "Altro" sostituisce l'opzione (la pagina toglie l'una quando si usa l'altro).
+      if (!q.multiSelect) { const one = altro || picked[0]; if (!one) return null; answers[q.question] = one; continue; }
       if (altro) picked.push(altro);
       if (!picked.length) return null;
       answers[q.question] = picked.join(", ");
     }
     return answers;
   }
+  permEl.addEventListener("input", (e) => {
+    const fs = e.target.closest("fieldset.q");
+    if (!fs || fs.querySelector('input[type="checkbox"]')) return;
+    if (e.target.classList.contains("altro") && e.target.value.trim()) fs.querySelectorAll('input[type="radio"]').forEach((x) => { x.checked = false; });
+    if (e.target.type === "radio") fs.querySelector(".altro").value = "";
+  });
   permEl.addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-b]");
     if (!b) return;
@@ -469,11 +495,12 @@
     for (const x of buttons) x.disabled = true;
     try {
       const r = await fetch(`/api/permessi/${encodeURIComponent(card.dataset.id)}`, {
-        method: "POST", headers: { "Content-Type": "application/json", "X-MC-Token": permToken },
+        method: "POST", headers: { "Content-Type": "application/json", "X-MC-Pagina": pageKey() },
         body: JSON.stringify(payload),
       });
       msg.textContent = r.ok ? ({ allow: item && item.kind === "domanda" ? "risposte inviate" : "approvato", deny: "negato", terminale: "lasciata al terminale" }[b.dataset.b])
-        : r.status === 410 ? "non piu' in attesa (risposto nel terminale o tempo scaduto)" : `errore ${r.status}, riprova`;
+        : r.status === 410 ? "non piu' in attesa (risposto nel terminale o tempo scaduto)"
+        : r.status === 403 ? "browser non abilitato: usa la voce del menu dell'icona" : `errore ${r.status}, riprova`;
       if (!r.ok && r.status !== 410) for (const x of buttons) x.disabled = false;
     } catch {
       msg.textContent = "server non raggiungibile, riprova";

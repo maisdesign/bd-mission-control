@@ -86,14 +86,24 @@ Hook entry for the Claude Code settings of a profile (or a file passed with `cla
   "command":"node \"C:/Progetti/bd-mission-control/multi/permesso-hook.mjs\" 8766","timeout":120}]}]}}
 ```
 
-The argument is the port of the page. Any problem (server off, wrong key, timeout) means no decision:
-the hook prints nothing and the terminal asks as usual. It never approves on its own.
+The argument is the port of the page. Any problem (server off or not the real one, wrong key, timeout)
+means no decision: the hook prints nothing and the terminal asks as usual. It never approves on its own.
+
+**Enable a browser once:** tray menu → "Abilita approvazioni in questo browser". It opens the page with
+the page key after `#chiave=`; the page keeps it in that browser and removes it from the address bar.
+Without it the page only shows how many requests are waiting.
 
 Security:
 
+- the server creates two random keys once, in `%LOCALAPPDATA%\mission-control\permessi-<port>.json`
+  (outside the repo, kept across restarts): one for the hook, one for the page;
+- before sending anything the hook checks that the server on the port is the real one (HMAC of a random
+  challenge with the hook key), so another program that takes the port gets neither the key nor the command;
 - the routes `/api/permessi*` answer only on a loopback connection with `Host` `127.0.0.1` or
-  `localhost` and the right port, even when `host` also lists a LAN address; a foreign `Origin` is refused;
-- the server creates a random key at each start in `%LOCALAPPDATA%\mission-control\permessi-<port>.json`
-  (outside the repo); the hook and the page must send it; a decision also needs an `Origin` header;
+  `localhost` and the right port, even when `host` also lists a LAN address; a foreign `Origin` is
+  refused; reading the requests and deciding need the page key, a decision also needs an `Origin` header;
+- every response forbids framing by other sites (`frame-ancestors 'self'`, `X-Frame-Options`);
+- the card shows all tool parameters; a request longer than 20000 characters can only be denied or
+  left to the terminal; questions with duplicate texts or over-long labels stay in the terminal;
 - requests never appear in `/api/state`, because a command or a file can contain secrets;
-- limit: any program running as the same Windows user can read the key and answer.
+- limit: a program running as the same Windows user can read the key file and answer.

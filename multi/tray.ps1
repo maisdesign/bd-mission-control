@@ -60,6 +60,19 @@ function Open-Panel([string]$slug) {
   Start-Process $url
 }
 
+# Abbinamento per le approvazioni (bmc-kve): apre la pagina con la chiave della pagina nell'ancora; la pagina
+# la salva nel browser e la toglie dalla barra. La chiave la crea il server in %LOCALAPPDATA%\mission-control.
+function Open-Pairing {
+  $file = Join-Path $env:LOCALAPPDATA ("mission-control\permessi-$Port.json")
+  $key = $null
+  try { $key = (Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).pageKey } catch {}
+  if (-not $key -or $key -notmatch '^[0-9a-f]{64}$') {
+    $tray.ShowBalloonTip(5000, 'Mission Control', 'Chiave delle approvazioni non trovata: il server e'' acceso?', [System.Windows.Forms.ToolTipIcon]::Warning)
+    return
+  }
+  Start-Process "$base/#chiave=$key"
+}
+
 # Icone: base e variante con pallino ambra (qualcuno attende input) o grigio (server giu').
 # Disegnate al volo (radar: tondo scuro, anello e centro ciano): nessun file di icona da distribuire.
 function New-TrayBitmap {
@@ -396,6 +409,7 @@ $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpen = $menu.Items.Add('Apri Mission Control')
 $miOpen.Font = New-Object System.Drawing.Font($miOpen.Font, [System.Drawing.FontStyle]::Bold)
 $miOpen.Add_Click({ Open-Panel '' })
+$menu.Items.Add('Abilita approvazioni in questo browser').Add_Click({ Open-Pairing }) | Out-Null
 $menu.Items.Add('Riepilogo').Add_Click({ Show-Summary }) | Out-Null
 $miNotify = New-Object System.Windows.Forms.ToolStripMenuItem('Notifiche')
 $miNotify.Checked = $true

@@ -443,7 +443,10 @@ async function getState() {
 }
 
 function send(res, code, body, type = "text/plain; charset=utf-8") {
-  res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+  // frame-ancestors/X-Frame-Options: nessun sito esterno puo' incorniciare le pagine (clickjacking sui pulsanti
+  // delle approvazioni); i pannelli restano incorniciabili dalla pagina principale, stessa origine.
+  res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN", "Content-Security-Policy": "frame-ancestors 'self'" });
   res.end(body);
 }
 
@@ -475,41 +478,56 @@ async function projectConfigJs(root, label, epicTitle) {
 }
 
 // --- Richieste di permesso (bmc-kve) ---
-// L'hook PermissionRequest (permesso-hook.mjs) manda la richiesta a POST /api/permessi/chiedi e resta in
-// attesa; il pannello le legge da GET /api/permessi e risponde con POST /api/permessi/<id>.
-// Nessuna decisione (tempo scaduto, hook chiuso, server spento) = il terminale chiede come sempre.
-// Le richieste NON passano da /api/state: il comando o il contenuto di un file possono contenere segreti
-// e /api/state e' servito anche sugli indirizzi di rete locale. Queste rotte rispondono solo a una
-// connessione loopback con Host 127.0.0.1/localhost e con la chiave segreta generata all'avvio.
-// Limite: qualunque programma che gira con l'utente di Windows puo' leggere il file della chiave.
+// L'hook PermissionRequest (permesso-hook.mjs) prima verifica che sulla porta ci sia davvero questo server
+// (POST /api/permessi/ciao: HMAC della sua sfida con la chiave dell'hook), poi manda la richiesta a
+// POST /api/permessi/chiedi e resta in attesa; il pannello le legge da GET /api/permessi e risponde con
+// POST /api/permessi/<id>. Nessuna decisione (tempo scaduto, hook chiuso, risposta data nel terminale,
+// server spento) = il terminale chiede come sempre.
+// Due chiavi, create una volta sola in %LOCALAPPDATA%\mission-control\permessi-<porta>.json (cartella
+// dell'utente, fuori dal repo): hookKey per l'hook, pageKey per la pagina. La pagina riceve la sua una
+// volta per browser dal menu dell'icona ("Abilita approvazioni in questo browser", #chiave=...): senza,
+// vede solo quante richieste ci sono. Cosi' un programma di un altro account Windows, che puo' raggiungere
+// 127.0.0.1 ma non leggere quella cartella, non puo' leggere i comandi ne' decidere.
+// Le richieste NON passano da /api/state, servito anche sugli indirizzi di rete locale. Queste rotte
+// rispondono solo a una connessione loopback con Host 127.0.0.1/localhost e Origin assente o uguale.
+// Limite: un programma che gira con lo stesso utente di Windows puo' leggere il file delle chiavi.
 const PERM = {
   enabled: CFG.permessi !== false && !CFG.hideSessions,
   waitMs: Math.max(5000, Number(CFG.permessiAttesaMs) || 90000),
-  token: crypto.randomBytes(24).toString("hex"),
+  hookKey: "", pageKey: "", ready: false,
   pending: new Map(),
 };
 const PERM_FILE = path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "mission-control", `permessi-${CFG.port}.json`);
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const PERM_MAX_BODY = 256 * 1024;
+const PERM_MAX_DETAIL = 20000;
+const KEY_RE = /^[0-9a-f]{64}$/;
 
-function writePermFile() {
-  if (!PERM.enabled || PERM.fileWritten) return;
-  PERM.fileWritten = true;
+// Legge le chiavi o le crea (una volta sola, "wx": due server che partono insieme non si sovrascrivono).
+// Il file non viene mai cancellato: le chiavi restano uguali tra un riavvio e l'altro.
+function loadPermKeys() {
+  if (!PERM.enabled || PERM.ready) return;
+  const valid = (k) => k && KEY_RE.test(k.hookKey) && KEY_RE.test(k.pageKey);
   try {
     fs.mkdirSync(path.dirname(PERM_FILE), { recursive: true });
-    fs.writeFileSync(PERM_FILE, JSON.stringify({ port: CFG.port, token: PERM.token, pid: process.pid }), { mode: 0o600 });
-    process.on("exit", () => {
-      try { if (JSON.parse(fs.readFileSync(PERM_FILE, "utf8")).token === PERM.token) fs.unlinkSync(PERM_FILE); } catch {}
-    });
+    let k = null;
+    try { k = JSON.parse(fs.readFileSync(PERM_FILE, "utf8")); } catch {}
+    if (!valid(k)) {
+      const fresh = { port: CFG.port, hookKey: crypto.randomBytes(32).toString("hex"), pageKey: crypto.randomBytes(32).toString("hex") };
+      try { fs.writeFileSync(PERM_FILE, JSON.stringify(fresh), { mode: 0o600, flag: k ? "w" : "wx" }); k = fresh; }
+      catch (err) { if (err.code !== "EEXIST") throw err; k = JSON.parse(fs.readFileSync(PERM_FILE, "utf8")); }
+    }
+    if (!valid(k)) throw new Error("chiavi non valide");
+    PERM.hookKey = k.hookKey; PERM.pageKey = k.pageKey; PERM.ready = true;
   } catch (err) {
-    console.error(`Richieste di permesso spente: non riesco a scrivere ${PERM_FILE} (${err.message})`);
+    console.error(`Richieste di permesso spente: ${PERM_FILE} non utilizzabile (${err.message})`);
     PERM.enabled = false;
   }
 }
 
 // 0 = ok, altrimenti il codice HTTP con cui rifiutare.
 function permGuard(req) {
-  if (!PERM.enabled) return 404;
+  if (!PERM.enabled || !PERM.ready) return 404;
   if (!LOOPBACK.has(req.socket.localAddress) || !LOOPBACK.has(req.socket.remoteAddress)) return 403;
   const hosts = [`127.0.0.1:${CFG.port}`, `localhost:${CFG.port}`];
   if (!hosts.includes(String(req.headers.host || "").toLowerCase())) return 403;
@@ -518,10 +536,10 @@ function permGuard(req) {
   return 0;
 }
 
-function tokenOk(req) {
-  const got = Buffer.from(String(req.headers["x-mc-token"] || ""));
-  const want = Buffer.from(PERM.token);
-  return got.length === want.length && crypto.timingSafeEqual(got, want);
+function keyOk(req, header, want) {
+  const got = Buffer.from(String(req.headers[header] || ""));
+  const w = Buffer.from(want);
+  return got.length === w.length && crypto.timingSafeEqual(got, w);
 }
 
 function readJsonBody(req) {
@@ -531,7 +549,7 @@ function readJsonBody(req) {
     const chunks = [];
     req.on("data", (c) => {
       size += c.length;
-      if (size > PERM_MAX_BODY) { reject(Object.assign(new Error("richiesta troppo grande"), { code: 413 })); req.destroy(); return; }
+      if (size > PERM_MAX_BODY) { req.pause(); reject(Object.assign(new Error("richiesta troppo grande"), { code: 413 })); return; }
       chunks.push(c);
     });
     req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { reject(Object.assign(new Error("JSON non valido"), { code: 400 })); } });
@@ -539,48 +557,99 @@ function readJsonBody(req) {
   });
 }
 
-const clip = (s, n) => { s = String(s ?? ""); return s.length > n ? `${s.slice(0, n)}… (+${s.length - n} caratteri)` : s; };
+// Tutti i parametri dello strumento, per intero: si approva solo cio' che si vede. Oltre PERM_MAX_DETAIL
+// caratteri la richiesta si mostra ma non si puo' approvare dalla pagina (solo Nega o terminale).
 function describeInput(tool, input) {
-  const i = input && typeof input === "object" ? input : {};
-  if (tool === "Bash" || tool === "PowerShell") return clip(i.command, 4000);
-  if (tool === "Write") return `${i.file_path || ""}\n\n${clip(i.content, 3000)}`;
-  if (tool === "Edit") return `${i.file_path || ""}\n\n- ${clip(i.old_string, 1500)}\n+ ${clip(i.new_string, 1500)}`;
-  if (i.file_path) return String(i.file_path);
-  if (i.url) return String(i.url);
-  return clip(JSON.stringify(i, null, 2), 4000);
+  if (!input || typeof input !== "object" || Array.isArray(input)) return JSON.stringify(input ?? null);
+  const keys = Object.keys(input).filter((k) => k !== "description");
+  const first = ["command", "file_path", "url", "pattern", "path"].filter((k) => keys.includes(k));
+  const parts = [];
+  for (const k of [...first, ...keys.filter((k) => !first.includes(k))]) {
+    const v = input[k];
+    const text = typeof v === "string" ? v : JSON.stringify(v, null, 2);
+    parts.push(keys.length === 1 && (k === "command" || k === "file_path" || k === "url") ? text : `${k}:${text.includes("\n") ? "\n" : " "}${text}`);
+  }
+  return parts.join("\n\n");
+}
+
+// Domande di AskUserQuestion: questions[{question, header, multiSelect, options[{label, description}]}].
+// Nessun testo accorciato (le etichette tornano come risposte e il testo della domanda e' la chiave):
+// se qualcosa non va (troppo lungo, domande uguali, chiavi strane) la domanda resta al terminale.
+function parseQuestions(input) {
+  const qs = input && Array.isArray(input.questions) ? input.questions : null;
+  if (!qs || !qs.length || qs.length > 4) return null;
+  const seen = new Set();
+  const out = [];
+  const str = (v, max) => typeof v === "string" && v.length <= max;
+  for (const q of qs) {
+    if (!q || !str(q.question, 2000) || !q.question.trim() || seen.has(q.question) || q.question === "__proto__") return null;
+    if (q.header !== undefined && !str(q.header, 200)) return null;
+    if (!Array.isArray(q.options) || !q.options.length || q.options.length > 8) return null;
+    const labels = new Set();
+    const options = [];
+    for (const o of q.options) {
+      if (!o || !str(o.label, 500) || !o.label.trim() || labels.has(o.label)) return null;
+      if (o.description !== undefined && !str(o.description, 2000)) return null;
+      labels.add(o.label);
+      options.push({ label: o.label, description: o.description || "" });
+    }
+    seen.add(q.question);
+    out.push({ question: q.question, header: q.header || "", multiSelect: q.multiSelect === true, options });
+  }
+  return out;
+}
+
+async function permHello(req, res) {
+  const body = await readJsonBody(req);
+  if (!body || typeof body.nonce !== "string" || !/^[0-9a-f]{32,128}$/.test(body.nonce)) return send(res, 400, "sfida non valida");
+  const proof = crypto.createHmac("sha256", PERM.hookKey).update(`mc-server:${body.nonce}`).digest("hex");
+  return send(res, 200, JSON.stringify({ proof }), "application/json; charset=utf-8");
 }
 
 async function permAsk(req, res) {
-  if (!tokenOk(req)) return send(res, 403, "chiave non valida");
+  if (!keyOk(req, "x-mc-token", PERM.hookKey)) return send(res, 403, "chiave non valida");
+  // Registrato subito: se l'hook chiude durante le letture qui sotto, la richiesta non entra in attesa.
+  let closed = false;
+  res.on("close", () => { closed = true; });
   const body = await readJsonBody(req);
+  if (!body || typeof body !== "object") return send(res, 400, "JSON non valido");
   const sessions = await readSessions().catch(() => []);
+  if (closed || res.destroyed) return;
   const sess = sessions.find((s) => s.sessionId && s.sessionId === body.session_id);
-  const id = crypto.randomBytes(9).toString("base64url");
+  const id = crypto.randomBytes(12).toString("base64url");
+  const tool = typeof body.tool_name === "string" ? body.tool_name : "?";
   const item = {
     id, at: Date.now(), until: Date.now() + PERM.waitMs,
     session: sess ? sess.name : "", profile: sess ? sess.profile : "",
     project: body.cwd ? path.basename(String(body.cwd)) : "", cwd: String(body.cwd || ""),
-    tool: String(body.tool_name || "?"), description: clip(body.tool_input && body.tool_input.description, 300),
-    detail: describeInput(body.tool_name, body.tool_input), mode: String(body.permission_mode || ""),
+    tool, description: typeof body.tool_input?.description === "string" ? body.tool_input.description : "",
+    detail: "", approvable: true, mode: String(body.permission_mode || ""),
   };
-  // AskUserQuestion: il pannello mostra le domande con le opzioni; la risposta torna all'hook come answers.
-  const questions = body.tool_name === "AskUserQuestion" ? parseQuestions(body.tool_input) : null;
-  if (body.tool_name === "AskUserQuestion" && !questions) return send(res, 200, JSON.stringify({ behavior: null }), "application/json; charset=utf-8");
-  if (questions) { item.kind = "domanda"; item.questions = questions; item.detail = ""; item.description = ""; }
+  let questions = null;
+  if (tool === "AskUserQuestion") {
+    questions = parseQuestions(body.tool_input);
+    if (!questions) return send(res, 200, JSON.stringify({ behavior: null }), "application/json; charset=utf-8");
+    item.kind = "domanda"; item.questions = questions; item.description = "";
+  } else {
+    item.detail = describeInput(tool, body.tool_input);
+    if (item.detail.length > PERM_MAX_DETAIL) {
+      item.detail = `${item.detail.slice(0, PERM_MAX_DETAIL)}\n\n… (${item.detail.length - PERM_MAX_DETAIL} caratteri non mostrati: si puo' approvare solo dal terminale)`;
+      item.approvable = false;
+    }
+  }
   let done = false;
   const finish = (behavior, answers) => {
-    if (done) return false;
+    if (done || closed || res.destroyed || Date.now() > item.until) return false;
     done = true;
     clearTimeout(timer);
     PERM.pending.delete(id);
-    const out = answers ? { behavior, answers } : { behavior };
-    if (!res.writableEnded && !res.destroyed) send(res, 200, JSON.stringify(out), "application/json; charset=utf-8");
+    send(res, 200, JSON.stringify(answers ? { behavior, answers } : { behavior }), "application/json; charset=utf-8");
     return true;
   };
-  const timer = setTimeout(() => finish(null), PERM.waitMs);
-  // L'hook ha chiuso (risposta data nel terminale, sessione chiusa, timeout dell'hook): la richiesta sparisce.
-  res.on("close", () => { if (!done) { done = true; clearTimeout(timer); PERM.pending.delete(id); } });
-  PERM.pending.set(id, { item, finish, questions, sessionId: String(body.session_id || ""), seenWaiting: false });
+  const drop = () => { if (!done) { done = true; clearTimeout(timer); PERM.pending.delete(id); } };
+  const timer = setTimeout(() => { if (!done) { drop(); if (!res.destroyed) send(res, 200, JSON.stringify({ behavior: null }), "application/json; charset=utf-8"); } }, PERM.waitMs);
+  res.on("close", drop);
+  PERM.pending.set(id, { item, finish, drop, questions, sessionId: typeof body.session_id === "string" ? body.session_id : "", seenWaiting: false });
   watchPending();
 }
 
@@ -609,44 +678,32 @@ function watchPending() {
   PERM.watcher.unref();
 }
 
-// Domande di AskUserQuestion nel formato dello strumento: questions[{question, header, multiSelect, options[{label, description}]}].
-function parseQuestions(input) {
-  const qs = input && Array.isArray(input.questions) ? input.questions : null;
-  if (!qs || !qs.length || qs.length > 4) return null;
-  const out = [];
-  for (const q of qs) {
-    if (!q || typeof q.question !== "string" || !q.question || !Array.isArray(q.options) || !q.options.length) return null;
-    out.push({
-      question: clip(q.question, 2000), header: clip(q.header, 60), multiSelect: q.multiSelect === true,
-      options: q.options.slice(0, 6).map((o) => ({ label: clip(o && o.label, 200), description: clip(o && o.description, 600) })),
-    });
-    // La chiave delle risposte e' il testo intero della domanda: se e' stato accorciato non si puo' rispondere.
-    if (out[out.length - 1].question !== q.question) return null;
-  }
-  return out;
-}
-
 async function permDecide(req, res, id) {
-  if (!tokenOk(req)) return send(res, 403, "chiave non valida");
+  if (!keyOk(req, "x-mc-pagina", PERM.pageKey)) return send(res, 403, "browser non abilitato");
   if (!req.headers.origin) return send(res, 403, "manca Origin");
   const body = await readJsonBody(req);
   // "terminale" = nessuna decisione: la richiesta torna al terminale della sessione.
-  if (!["allow", "deny", "terminale"].includes(body.behavior)) return send(res, 400, "behavior deve essere allow, deny o terminale");
+  if (!body || !["allow", "deny", "terminale"].includes(body.behavior)) return send(res, 400, "behavior deve essere allow, deny o terminale");
   const p = PERM.pending.get(id);
   if (!p) return send(res, 410, "richiesta non piu' in attesa");
   let answers;
-  if (p.questions && body.behavior === "allow") {
-    const a = body.answers;
-    if (!a || typeof a !== "object") return send(res, 400, "mancano le risposte");
-    answers = {};
-    for (const q of p.questions) {
-      const v = a[q.question];
-      if (typeof v !== "string" || !v.trim() || v.length > 4000) return send(res, 400, "ogni domanda vuole una risposta");
-      answers[q.question] = v;
+  if (p.questions) {
+    if (body.behavior === "deny") return send(res, 400, "a una domanda si risponde o la si lascia al terminale");
+    if (body.behavior === "allow") {
+      const a = body.answers;
+      if (!a || typeof a !== "object" || Array.isArray(a)) return send(res, 400, "mancano le risposte");
+      answers = Object.create(null);
+      for (const q of p.questions) {
+        const v = Object.hasOwn(a, q.question) ? a[q.question] : undefined;
+        if (typeof v !== "string" || !v.trim() || v.length > 4000) return send(res, 400, "ogni domanda vuole una risposta");
+        answers[q.question] = v;
+      }
     }
+  } else if (body.behavior === "allow" && !p.item.approvable) {
+    return send(res, 400, "richiesta troppo lunga: si approva solo dal terminale");
   }
-  if (p.questions && body.behavior === "deny") return send(res, 400, "a una domanda si risponde o la si lascia al terminale");
-  if (!p.finish(body.behavior === "terminale" ? null : body.behavior, answers)) return send(res, 410, "richiesta non piu' in attesa");
+  const ok = p.finish(body.behavior === "terminale" ? null : body.behavior, answers);
+  if (!ok) { p.drop(); return send(res, 410, "richiesta non piu' in attesa"); }
   return send(res, 200, JSON.stringify({ ok: true }), "application/json; charset=utf-8");
 }
 
@@ -654,11 +711,13 @@ async function permRoutes(req, res, p) {
   const bad = permGuard(req);
   if (bad) return send(res, bad, bad === 404 ? "non trovato" : "vietato");
   if (p === "/api/permessi" && req.method === "GET") {
+    if (!keyOk(req, "x-mc-pagina", PERM.pageKey)) return send(res, 401, JSON.stringify({ paired: false, count: PERM.pending.size }), "application/json; charset=utf-8");
     const items = [...PERM.pending.values()].map((x) => x.item).sort((a, b) => a.at - b.at);
-    return send(res, 200, JSON.stringify({ token: PERM.token, now: Date.now(), items }), "application/json; charset=utf-8");
+    return send(res, 200, JSON.stringify({ paired: true, now: Date.now(), items }), "application/json; charset=utf-8");
   }
+  if (p === "/api/permessi/ciao" && req.method === "POST") return permHello(req, res);
   if (p === "/api/permessi/chiedi" && req.method === "POST") return permAsk(req, res);
-  const m = p.match(/^\/api\/permessi\/([A-Za-z0-9_-]{6,32})$/);
+  const m = p.match(/^\/api\/permessi\/([A-Za-z0-9_-]{8,32})$/);
   if (m && req.method === "POST") return permDecide(req, res, m[1]);
   return send(res, 405, "metodo non permesso");
 }
@@ -735,9 +794,8 @@ for (const host of [].concat(CFG.host)) {
     throw err;
   });
   server.listen(CFG.port, host, () => {
-    // Il file della chiave si scrive solo dopo aver preso la porta su loopback: un secondo server sulla
-    // stessa porta (EADDRINUSE) non deve sovrascrivere la chiave di quello in funzione.
-    if (LOOPBACK.has(host) || host === "localhost") writePermFile();
+    // Le approvazioni partono solo se questo processo ascolta davvero su 127.0.0.1, l'indirizzo usato dall'hook.
+    if (server.address()?.address === "127.0.0.1") loadPermKeys();
     console.log(`Mission Control → http://${host}:${CFG.port}/`);
   });
 }
