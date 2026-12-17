@@ -373,8 +373,9 @@ function slugFor(root) {
   return slug;
 }
 
-async function readSessions() {
-  const alive = await livePids();
+// checkAlive=false: anche i file di sessioni non piu' vive (serve solo a leggere lo stato per sessionId).
+async function readSessions(checkAlive = true) {
+  const alive = checkAlive ? await livePids() : null;
   const out = [];
   for (const pattern of CFG.sessionRoots) {
     for (const dir of expandGlob(pattern)) {
@@ -384,7 +385,7 @@ async function readSessions() {
         if (!/^\d+\.json$/.test(f)) continue;
         let s;
         try { s = JSON.parse(await fsp.readFile(path.join(dir, f), "utf8")); } catch { continue; }
-        if (!s || !s.pid || !s.cwd || !alive.has(Number(s.pid))) continue;
+        if (!s || !s.pid || !s.cwd || (alive && !alive.has(Number(s.pid)))) continue;
         out.push({
           pid: s.pid, sessionId: s.sessionId, name: s.name || path.basename(s.cwd),
           status: s.status || "unknown", waitingFor: s.waitingFor || "", cwd: s.cwd,
@@ -579,7 +580,33 @@ async function permAsk(req, res) {
   const timer = setTimeout(() => finish(null), PERM.waitMs);
   // L'hook ha chiuso (risposta data nel terminale, sessione chiusa, timeout dell'hook): la richiesta sparisce.
   res.on("close", () => { if (!done) { done = true; clearTimeout(timer); PERM.pending.delete(id); } });
-  PERM.pending.set(id, { item, finish, questions });
+  PERM.pending.set(id, { item, finish, questions, sessionId: String(body.session_id || ""), seenWaiting: false });
+  watchPending();
+}
+
+// Risposta data nel terminale: Claude Code non chiude l'hook, quindi la scheda resterebbe fino al tempo
+// massimo. Se la sessione e' stata vista "waiting" e poi non lo e' piu' (o il suo file sparisce), la
+// richiesta ha avuto risposta altrove: la scheda si toglie e l'hook esce senza decidere.
+// Se lo stato "waiting" non viene mai visto (risposta in meno di un giro), resta il tempo massimo.
+function watchPending() {
+  if (PERM.watcher) return;
+  PERM.watcher = setInterval(async () => {
+    if (!PERM.pending.size) { clearInterval(PERM.watcher); PERM.watcher = null; return; }
+    if (PERM.watching) return;
+    PERM.watching = true;
+    try {
+      const sessions = await readSessions(false);
+      for (const p of [...PERM.pending.values()]) {
+        if (!p.sessionId) continue;
+        const s = sessions.find((x) => x.sessionId === p.sessionId);
+        if (s && s.status === "waiting") p.seenWaiting = true;
+        else if (p.seenWaiting) p.finish(null);
+      }
+    } catch (err) {
+      console.error(`permessi: stato sessioni non leggibile (${err.message})`);
+    } finally { PERM.watching = false; }
+  }, CFG.permessiControlloMs || 1000);
+  PERM.watcher.unref();
 }
 
 // Domande di AskUserQuestion nel formato dello strumento: questions[{question, header, multiSelect, options[{label, description}]}].

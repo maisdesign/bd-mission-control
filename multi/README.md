@@ -74,7 +74,9 @@ With a `PermissionRequest` hook, a Claude Code session also sends its permission
 file edits, ...) and its `AskUserQuestion` questions to the page. They appear in an amber band at the
 top: **Approva** / **Nega** for a tool, the options plus a free "Altro" field for a question, and
 **Rispondi nel terminale** to leave it to the terminal. The terminal asks at the same time, so the
-first answer wins; after `permessiAttesaMs` the card disappears and only the terminal is left.
+first answer wins. Claude Code does not stop the hook when you answer in the terminal, so the server
+watches the session file: once the session was "waiting" and is no longer, the card disappears. After
+`permessiAttesaMs` the card disappears anyway and only the terminal is left.
 `ExitPlanMode` stays in the terminal. There is no "always allow".
 
 Hook entry for the Claude Code settings of a profile (or a file passed with `claude --settings`):

@@ -50,7 +50,7 @@ async function startServer(t, config = {}) {
     child.once('exit', (code) => { clearTimeout(timer); ko(new Error(`server exited with ${code}`)); });
   });
   const keyFile = join(local, 'mission-control', `permessi-${port}.json`);
-  return { port, env, keyFile, local };
+  return { port, env, keyFile, local, sessions: join(dir, 'sessions') };
 }
 
 // Richiesta HTTP grezza (serve per scegliere Host e Origin).
@@ -240,4 +240,21 @@ test('permessi: con hideSessions le rotte non esistono e il file della chiave no
   const { port, keyFile } = await startServer(t, { hideSessions: true });
   assert.equal((await raw(port, { path: '/api/permessi' })).status, 404);
   await assert.rejects(readFile(keyFile));
+});
+
+test('permessi: risposta data nel terminale (la sessione esce da "waiting") toglie la scheda', async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const file = join(sessions, '4242.json');
+  const sess = (status) => writeFile(file, JSON.stringify({ pid: 4242, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prova', status }));
+  await sess('busy');
+  const hook = runHook(port, env, askInput());
+  await waitItems(port);
+  await new Promise((s) => setTimeout(s, 1500));
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1, 'busy prima del dialogo: la scheda resta');
+  await sess('waiting');
+  await new Promise((s) => setTimeout(s, 1500));
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1, 'waiting: la scheda resta');
+  await sess('busy');
+  assert.deepEqual(await hook, { code: 0, out: '' });
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
 });
