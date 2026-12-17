@@ -513,7 +513,8 @@ function hexEqual(a, b) {
 // Il file non viene mai cancellato: le chiavi restano uguali tra un riavvio e l'altro.
 function loadPermKeys() {
   if (!PERM.enabled || PERM.ready) return;
-  const valid = (k) => k && KEY_RE.test(k.hookKey) && KEY_RE.test(k.pageKey);
+  const valid = (k) => k && typeof k.hookKey === "string" && typeof k.pageKey === "string"
+    && KEY_RE.test(k.hookKey) && KEY_RE.test(k.pageKey) && k.hookKey !== k.pageKey;
   try {
     fs.mkdirSync(path.dirname(PERM_FILE), { recursive: true });
     let k = null;
@@ -607,7 +608,8 @@ function parseQuestions(input) {
     seen.add(q.question);
     out.push({ question: q.question, header: q.header || "", multiSelect: q.multiSelect === true, options });
   }
-  return out;
+  // Stesso limite complessivo degli altri strumenti: oltre, la domanda resta al terminale.
+  return JSON.stringify(out).length > PERM_MAX_DETAIL ? null : out;
 }
 
 async function permHello(req, res) {
@@ -633,7 +635,9 @@ async function permAsk(req, res) {
   }
   const sessions = await readSessions().catch(() => []);
   if (closed || res.destroyed) return;
-  const sess = sessions.find((s) => s.sessionId && s.sessionId === body.session_id);
+  // Solo un'associazione univoca: con due sessioni vive con lo stesso id non si sceglie a caso.
+  const matches = typeof body.session_id === "string" && body.session_id ? sessions.filter((s) => s.sessionId === body.session_id) : [];
+  const sess = matches.length === 1 ? matches[0] : null;
   const id = crypto.randomBytes(12).toString("base64url");
   const tool = typeof body.tool_name === "string" ? body.tool_name : "?";
   const desc = body.tool_input && typeof body.tool_input.description === "string" ? body.tool_input.description : "";
@@ -675,7 +679,7 @@ async function permAsk(req, res) {
   res.on("close", () => end(null));
   // Per togliere la scheda quando si risponde nel terminale serve la sessione viva (pid + profilo) di adesso.
   const watch = sess ? { sessionId: sess.sessionId, pid: sess.pid, profile: sess.profile, seenWaiting: false, notWaiting: 0 } : null;
-  PERM.pending.set(id, { item, end, questions, watch });
+  PERM.pending.set(id, { item, end, questions, watch, sid: typeof body.session_id === "string" ? body.session_id : "" });
   if (watch) watchPending();
 }
 
@@ -693,15 +697,18 @@ function watchPending() {
     PERM.watching = true;
     try {
       const sessions = await readSessions(false);
+      // Contate dopo la lettura e su tutte le richieste in attesa (anche quelle senza controllo).
       const perSession = new Map();
-      for (const p of watched) perSession.set(p.watch.sessionId, (perSession.get(p.watch.sessionId) || 0) + 1);
-      for (const p of watched) {
+      for (const p of PERM.pending.values()) if (p.sid) perSession.set(p.sid, (perSession.get(p.sid) || 0) + 1);
+      for (const p of [...PERM.pending.values()]) {
         const w = p.watch;
-        if (perSession.get(w.sessionId) > 1) continue;
+        if (!w) continue;
+        if (perSession.get(w.sessionId) > 1) { w.notWaiting = 0; continue; }
         const s = sessions.find((x) => x.sessionId === w.sessionId && Number(x.pid) === Number(w.pid) && x.profile === w.profile);
-        if (!s) continue;
+        if (!s) { w.notWaiting = 0; continue; }
         if (s.status === "waiting") { w.seenWaiting = true; w.notWaiting = 0; }
-        else if (w.seenWaiting && ++w.notWaiting >= 2) p.end(null);
+        else if (["busy", "idle", "shell"].includes(s.status)) { if (w.seenWaiting && ++w.notWaiting >= 2) p.end(null); }
+        else w.notWaiting = 0;
       }
     } catch (err) {
       console.error(`permessi: stato sessioni non leggibile (${err.message})`);

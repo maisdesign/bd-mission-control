@@ -427,13 +427,17 @@ test('permessi: casi dubbi del controllo terminale lasciano la scheda (file spar
   await h3;
 });
 
-test('permessi: un file delle chiavi non valido non viene sovrascritto e le approvazioni restano spente', async (t) => {
+for (const [name, content] of [
+  ['vecchio formato', '{"token":"vecchio formato"}'],
+  ['chiavi uguali', JSON.stringify({ hookKey: 'a'.repeat(64), pageKey: 'a'.repeat(64) })],
+  ['chiave non stringa', JSON.stringify({ hookKey: ['b'.repeat(64)], pageKey: 'c'.repeat(64) })],
+]) test(`permessi: file delle chiavi non valido (${name}) non sovrascritto, approvazioni spente`, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'bmc-perm-bad-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const port = await freePort();
   await mkdir(join(dir, 'mission-control'));
   const keyFile = join(dir, 'mission-control', `permessi-${port}.json`);
-  await writeFile(keyFile, '{"token":"vecchio formato"}');
+  await writeFile(keyFile, content);
   const app = join(dir, 'app');
   await mkdir(join(app, 'public'), { recursive: true });
   await copyFile(join(repoRoot, 'multi', 'server.mjs'), join(app, 'server.mjs'));
@@ -443,5 +447,29 @@ test('permessi: un file delle chiavi non valido non viene sovrascritto e le appr
   t.after(async () => { child.kill(); await closed; });
   await new Promise((ok, ko) => { const tm = setTimeout(() => ko(new Error('avvio')), TIMEOUT_MS); child.stdout.on('data', (d) => { if (String(d).includes(String(port))) { clearTimeout(tm); ok(); } }); });
   assert.equal((await raw(port, { path: '/api/permessi' })).status, 404);
-  assert.equal(await readFile(keyFile, 'utf8'), '{"token":"vecchio formato"}');
+  assert.equal(await readFile(keyFile, 'utf8'), content);
+});
+
+test('permessi: la scheda porta profilo e percorso; due sessioni con lo stesso id = nessuna chiusura automatica', async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const w = (pid, status) => writeFile(join(sessions, `${pid}.json`), JSON.stringify({ pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Doppia', status }));
+  await w(5001, 'waiting'); await w(5002, 'waiting');
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].cwd, join(tmpdir(), 'ProgettoProva'));
+  assert.equal(d.items[0].session, '', 'id non univoco: nessun nome scelto a caso');
+  await new Promise((s) => setTimeout(s, 1500));
+  await w(5001, 'busy'); await w(5002, 'busy');
+  await new Promise((s) => setTimeout(s, 3000));
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1);
+  await decide(port, d.items[0].id, d.token, 'deny');
+  await hook;
+});
+
+test('permessi: una domanda oltre il limite complessivo resta al terminale', async (t) => {
+  const { port, env } = await startServer(t);
+  const opt = (n) => ({ label: `O${n}`, description: 'd'.repeat(1900) });
+  const questions = [1, 2, 3, 4].map((q) => ({ question: `Domanda ${q}?`, options: [1, 2, 3].map(opt) }));
+  assert.deepEqual(await runHook(port, env, askInput('AskUserQuestion', { questions })), { code: 0, out: '' });
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
 });

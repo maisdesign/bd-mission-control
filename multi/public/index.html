@@ -128,6 +128,8 @@
   .perm .opt span { display: flex; flex-direction: column; }
   .perm .opt small, .perm legend small { color: var(--muted); font-size: 12px; }
   .perm .altro { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.35); color: var(--text); }
+  .perm .pw { font-family: var(--mono); font-size: 11px; color: var(--text-2); margin-top: 4px; word-break: break-all; }
+  .perm .pw code { color: var(--accent); }
   .perm-note { font-size: 13px; color: var(--amber); }
   .perm .left { color: var(--muted); font-family: var(--mono); font-size: 11px; margin-left: auto; }
 </style>
@@ -416,7 +418,8 @@
     renderPerm();
   }
   function permCard(i) {
-    const head = `<div class="ph"><b>${esc(i.session || "sessione")}</b><span>${esc(i.project)}</span>${i.kind === "domanda" ? "<span>fa una domanda</span>" : `<span>chiede <code>${esc(i.tool)}</code></span>`}${i.description ? `<span>${esc(i.description)}</span>` : ""}<span class="left" data-until="${Number(i.until) || 0}"></span></div>`;
+    const head = `<div class="ph"><b>${esc(i.session || "sessione")}</b><span>${esc(i.project)}</span>${i.kind === "domanda" ? "<span>fa una domanda</span>" : `<span>chiede <code>${esc(i.tool)}</code></span>`}${i.description ? `<span>${esc(i.description)}</span>` : ""}<span class="left" data-until="${Number(i.until) || 0}"></span></div>
+      <div class="pw">${i.profile ? `<code>${esc(i.profile)}</code> · ` : ""}${esc(i.cwd || "cartella sconosciuta")}</div>`;
     if (i.kind !== "domanda") {
       return `${head}<pre>${esc(i.detail)}</pre>
         <div class="pa">${i.approvable === false ? "" : '<button type="button" class="ok" data-b="allow">Approva</button>'}<button type="button" class="no" data-b="deny">Nega</button><button type="button" class="term" data-b="terminale">Rispondi nel terminale</button><span class="pmsg"></span></div>`;

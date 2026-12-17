@@ -105,7 +105,8 @@ Security:
   refused; reading the requests and deciding need the page key, a decision also needs an `Origin` header;
 - every response forbids framing by other sites (`frame-ancestors 'self'`, `X-Frame-Options`);
 - the card shows all tool parameters; a request longer than 20000 characters can only be denied or
-  left to the terminal; questions with duplicate texts or over-long labels stay in the terminal;
+  left to the terminal; questions over the same total size, with duplicate texts or over-long labels
+  stay in the terminal; each card shows the session profile and full folder;
 - projects in `scanExclude` never send their requests to the page;
 - an existing but invalid key file is never overwritten: approvals stay off until you fix or delete it;
 - requests never appear in `/api/state`, because a command or a file can contain secrets;
