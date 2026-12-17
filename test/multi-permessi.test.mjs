@@ -5,6 +5,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,9 +40,12 @@ async function startServer(t, config = {}) {
   await mkdir(join(dir, 'sessions'));
   await mkdir(local);
   await copyFile(join(repoRoot, 'multi', 'server.mjs'), join(app, 'server.mjs'));
+  await copyFile(join(repoRoot, 'multi', 'public', 'index.html'), join(app, 'public', 'index.html'));
   const port = await freePort();
   await writeFile(join(app, 'mission-control.config.json'), JSON.stringify({
-    port, host: '127.0.0.1', sessionRoots: [join(dir, 'sessions')], scanRoots: [], bd: join(dir, 'no-such-bd'), ...config,
+    port, host: '127.0.0.1', sessionRoots: [join(dir, 'sessions')], scanRoots: [], bd: join(dir, 'no-such-bd'),
+    // Nei test i pid delle sessioni finte non sono processi claude.exe vivi.
+    checkSessionPids: false, ...config,
   }), 'utf8');
   const env = { ...process.env, LOCALAPPDATA: local };
   child = spawn(process.execPath, [join(app, 'server.mjs')], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env });
@@ -81,6 +85,15 @@ function runHook(port, env, input) {
   });
 }
 
+// Richiesta firmata come la manda l'hook (per i test che parlano direttamente al server).
+function signedAsk(port, hookKey, input) {
+  const body = JSON.stringify({ nonce: crypto.randomBytes(24).toString('hex'), ...input });
+  const auth = crypto.createHmac('sha256', hookKey).update(`mc-hook:${body}`).digest('hex');
+  const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/permessi/chiedi', headers: { 'Content-Type': 'application/json', 'X-MC-Auth': auth } });
+  req.on('error', () => {});
+  return { req, body };
+}
+
 const askInput = (tool = 'Bash', tool_input = { command: 'mkdir prova', description: 'Crea la cartella' }) => ({
   session_id: 'sess-1', cwd: join(tmpdir(), 'ProgettoProva'), permission_mode: 'default',
   hook_event_name: 'PermissionRequest', tool_name: tool, tool_input,
@@ -107,7 +120,7 @@ test('permessi: Approva dal pannello arriva all\'hook come allow', async (t) => 
   const hook = runHook(port, env, askInput());
   const d = await waitItems(port);
   assert.equal(d.items[0].tool, 'Bash');
-  assert.equal(d.items[0].detail, 'mkdir prova');
+  assert.equal(d.items[0].detail, 'command: mkdir prova\n\ndescription: Crea la cartella');
   assert.equal(d.items[0].project, 'ProgettoProva');
   const r = await decide(port, d.items[0].id, d.token, 'allow');
   assert.equal(r.status, 200);
@@ -228,10 +241,8 @@ test('permessi: Host, Origin e chiave vengono controllati; /api/state non mostra
 
 test('permessi: se l\'hook chiude prima, la richiesta sparisce e non si puo\' piu\' approvare', async (t) => {
   const { port, keyFile } = await startServer(t);
-  const { hookKey: token } = JSON.parse(await readFile(keyFile, 'utf8'));
-  const body = JSON.stringify(askInput());
-  const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/permessi/chiedi', headers: { 'Content-Type': 'application/json', 'X-MC-Token': token } });
-  req.on('error', () => {});
+  const { hookKey } = JSON.parse(await readFile(keyFile, 'utf8'));
+  const { req, body } = signedAsk(port, hookKey, askInput());
   req.end(body);
   const d = await waitItems(port);
   req.destroy();
@@ -280,6 +291,7 @@ test('permessi: le pagine non si possono incorniciare da altri siti', async (t) 
   const { port } = await startServer(t);
   for (const path of ['/', '/api/state']) {
     const r = await new Promise((ok, ko) => http.get({ host: '127.0.0.1', port, path }, (res) => { res.resume(); ok(res); }).on('error', ko));
+    assert.equal(r.statusCode, 200, path);
     assert.equal(r.headers['x-frame-options'], 'SAMEORIGIN');
     assert.equal(r.headers['content-security-policy'], "frame-ancestors 'self'");
   }
@@ -342,9 +354,7 @@ test('permessi: domande uguali, __proto__ o etichette troppo lunghe restano al t
 test('permessi: hook che chiude subito non lascia una scheda fantasma', async (t) => {
   const { port, keyFile } = await startServer(t);
   const { hookKey } = JSON.parse(await readFile(keyFile, 'utf8'));
-  const body = JSON.stringify(askInput());
-  const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/permessi/chiedi', headers: { 'Content-Type': 'application/json', 'X-MC-Token': hookKey } });
-  req.on('error', () => {});
+  const { req, body } = signedAsk(port, hookKey, askInput());
   req.end(body, () => setImmediate(() => req.destroy()));
   await new Promise((s) => setTimeout(s, 800));
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
@@ -356,4 +366,82 @@ test('permessi: le due chiavi sono valide e diverse', async (t) => {
   assert.match(k1.hookKey, /^[0-9a-f]{64}$/);
   assert.match(k1.pageKey, /^[0-9a-f]{64}$/);
   assert.notEqual(k1.hookKey, k1.pageKey);
+});
+
+test('permessi: la decisione deve essere firmata dal server per quella richiesta', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bmc-perm-mac-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hookKey = 'e'.repeat(64);
+  const seen = [];
+  const fake = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (c) => { b += c; });
+    req.on('end', () => {
+      seen.push(JSON.stringify(req.headers));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url.endsWith('/ciao')) {
+        const { nonce } = JSON.parse(b);
+        res.end(JSON.stringify({ proof: crypto.createHmac('sha256', hookKey).update(`mc-server:${nonce}`).digest('hex') }));
+      } else res.end(JSON.stringify({ behavior: 'allow', mac: 'f'.repeat(64) }));
+    });
+  });
+  await new Promise((ok) => fake.listen(0, '127.0.0.1', ok));
+  t.after(() => new Promise((ok) => fake.close(ok)));
+  const port = fake.address().port;
+  await mkdir(join(dir, 'mission-control'));
+  await writeFile(join(dir, 'mission-control', `permessi-${port}.json`), JSON.stringify({ hookKey, pageKey: 'd'.repeat(64) }));
+  assert.deepEqual(await runHook(port, { ...process.env, LOCALAPPDATA: dir }, askInput()), { code: 0, out: '' });
+  assert.equal(seen.length, 2);
+  assert.ok(!seen.join('').includes(hookKey), 'la chiave dell\'hook non viaggia');
+});
+
+test('permessi: richieste di un progetto escluso non arrivano al pannello', async (t) => {
+  const cwd = join(tmpdir(), 'ProgettoProva');
+  const { port, env } = await startServer(t, { scanExclude: [cwd] });
+  assert.deepEqual(await runHook(port, env, askInput()), { code: 0, out: '' });
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
+});
+
+test('permessi: casi dubbi del controllo terminale lasciano la scheda (file sparito, due richieste)', async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const file = join(sessions, '4243.json');
+  const sess = (status) => writeFile(file, JSON.stringify({ pid: 4243, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prova', status }));
+  await sess('waiting');
+  const h1 = runHook(port, env, askInput('Bash', { command: 'uno' }));
+  const h2 = runHook(port, env, askInput('Bash', { command: 'due' }));
+  const d = await waitItems(port, 2);
+  await sess('busy');
+  await new Promise((s) => setTimeout(s, 3000));
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 2, 'due richieste della stessa sessione: nessuna chiusura automatica');
+  for (const it of d.items) await decide(port, it.id, d.token, 'deny');
+  await Promise.all([h1, h2]);
+  await sess('waiting');
+  const h3 = runHook(port, env, askInput());
+  await waitItems(port);
+  await new Promise((s) => setTimeout(s, 1500));
+  await rm(file);
+  await new Promise((s) => setTimeout(s, 2500));
+  const d3 = JSON.parse((await raw(port, { path: '/api/permessi' })).body);
+  assert.equal(d3.items.length, 1, 'file sparito: la scheda resta');
+  await decide(port, d3.items[0].id, PAGE_KEYS.get(port), 'deny');
+  await h3;
+});
+
+test('permessi: un file delle chiavi non valido non viene sovrascritto e le approvazioni restano spente', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bmc-perm-bad-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const port = await freePort();
+  await mkdir(join(dir, 'mission-control'));
+  const keyFile = join(dir, 'mission-control', `permessi-${port}.json`);
+  await writeFile(keyFile, '{"token":"vecchio formato"}');
+  const app = join(dir, 'app');
+  await mkdir(join(app, 'public'), { recursive: true });
+  await copyFile(join(repoRoot, 'multi', 'server.mjs'), join(app, 'server.mjs'));
+  await writeFile(join(app, 'mission-control.config.json'), JSON.stringify({ port, host: '127.0.0.1', sessionRoots: [join(dir, 's')], scanRoots: [], bd: join(dir, 'x') }));
+  const child = spawn(process.execPath, [join(app, 'server.mjs')], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, LOCALAPPDATA: dir } });
+  const closed = new Promise((ok) => child.once('close', ok));
+  t.after(async () => { child.kill(); await closed; });
+  await new Promise((ok, ko) => { const tm = setTimeout(() => ko(new Error('avvio')), TIMEOUT_MS); child.stdout.on('data', (d) => { if (String(d).includes(String(port))) { clearTimeout(tm); ok(); } }); });
+  assert.equal((await raw(port, { path: '/api/permessi' })).status, 404);
+  assert.equal(await readFile(keyFile, 'utf8'), '{"token":"vecchio formato"}');
 });

@@ -374,7 +374,7 @@ function slugFor(root) {
 }
 
 // checkAlive=false: anche i file di sessioni non piu' vive (serve solo a leggere lo stato per sessionId).
-async function readSessions(checkAlive = true) {
+async function readSessions(checkAlive = CFG.checkSessionPids !== false) {
   const alive = checkAlive ? await livePids() : null;
   const out = [];
   for (const pattern of CFG.sessionRoots) {
@@ -479,8 +479,8 @@ async function projectConfigJs(root, label, epicTitle) {
 
 // --- Richieste di permesso (bmc-kve) ---
 // L'hook PermissionRequest (permesso-hook.mjs) prima verifica che sulla porta ci sia davvero questo server
-// (POST /api/permessi/ciao: HMAC della sua sfida con la chiave dell'hook), poi manda la richiesta a
-// POST /api/permessi/chiedi e resta in attesa; il pannello le legge da GET /api/permessi e risponde con
+// (POST /api/permessi/ciao: HMAC della sua sfida con la chiave dell'hook), poi manda la richiesta firmata
+// a POST /api/permessi/chiedi e resta in attesa (la decisione torna firmata); il pannello le legge da GET /api/permessi e risponde con
 // POST /api/permessi/<id>. Nessuna decisione (tempo scaduto, hook chiuso, risposta data nel terminale,
 // server spento) = il terminale chiede come sempre.
 // Due chiavi, create una volta sola in %LOCALAPPDATA%\mission-control\permessi-<porta>.json (cartella
@@ -502,6 +502,12 @@ const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const PERM_MAX_BODY = 256 * 1024;
 const PERM_MAX_DETAIL = 20000;
 const KEY_RE = /^[0-9a-f]{64}$/;
+const RAW = Symbol("raw");
+const hmac = (key, text) => crypto.createHmac("sha256", key).update(text).digest("hex");
+function hexEqual(a, b) {
+  const x = Buffer.from(String(a || ""), "utf8"), y = Buffer.from(String(b || ""), "utf8");
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
 
 // Legge le chiavi o le crea (una volta sola, "wx": due server che partono insieme non si sovrascrivono).
 // Il file non viene mai cancellato: le chiavi restano uguali tra un riavvio e l'altro.
@@ -512,12 +518,13 @@ function loadPermKeys() {
     fs.mkdirSync(path.dirname(PERM_FILE), { recursive: true });
     let k = null;
     try { k = JSON.parse(fs.readFileSync(PERM_FILE, "utf8")); } catch {}
-    if (!valid(k)) {
+    if (!k && !fs.existsSync(PERM_FILE)) {
       const fresh = { port: CFG.port, hookKey: crypto.randomBytes(32).toString("hex"), pageKey: crypto.randomBytes(32).toString("hex") };
-      try { fs.writeFileSync(PERM_FILE, JSON.stringify(fresh), { mode: 0o600, flag: k ? "w" : "wx" }); k = fresh; }
+      try { fs.writeFileSync(PERM_FILE, JSON.stringify(fresh), { mode: 0o600, flag: "wx" }); k = fresh; }
       catch (err) { if (err.code !== "EEXIST") throw err; k = JSON.parse(fs.readFileSync(PERM_FILE, "utf8")); }
     }
-    if (!valid(k)) throw new Error("chiavi non valide");
+    // Un file esistente ma non valido non si sovrascrive: va controllato (o cancellato) a mano.
+    if (!valid(k)) throw new Error("chiavi non valide: controlla o cancella il file");
     PERM.hookKey = k.hookKey; PERM.pageKey = k.pageKey; PERM.ready = true;
   } catch (err) {
     console.error(`Richieste di permesso spente: ${PERM_FILE} non utilizzabile (${err.message})`);
@@ -552,7 +559,11 @@ function readJsonBody(req) {
       if (size > PERM_MAX_BODY) { req.pause(); reject(Object.assign(new Error("richiesta troppo grande"), { code: 413 })); return; }
       chunks.push(c);
     });
-    req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { reject(Object.assign(new Error("JSON non valido"), { code: 400 })); } });
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      try { const v = JSON.parse(text); if (v && typeof v === "object") Object.defineProperty(v, RAW, { value: text }); resolve(v); }
+      catch { reject(Object.assign(new Error("JSON non valido"), { code: 400 })); }
+    });
     req.on("error", reject);
   });
 }
@@ -561,7 +572,7 @@ function readJsonBody(req) {
 // caratteri la richiesta si mostra ma non si puo' approvare dalla pagina (solo Nega o terminale).
 function describeInput(tool, input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return JSON.stringify(input ?? null);
-  const keys = Object.keys(input).filter((k) => k !== "description");
+  const keys = Object.keys(input);
   const first = ["command", "file_path", "url", "pattern", "path"].filter((k) => keys.includes(k));
   const parts = [];
   for (const k of [...first, ...keys.filter((k) => !first.includes(k))]) {
@@ -602,33 +613,41 @@ function parseQuestions(input) {
 async function permHello(req, res) {
   const body = await readJsonBody(req);
   if (!body || typeof body.nonce !== "string" || !/^[0-9a-f]{32,128}$/.test(body.nonce)) return send(res, 400, "sfida non valida");
-  const proof = crypto.createHmac("sha256", PERM.hookKey).update(`mc-server:${body.nonce}`).digest("hex");
+  const proof = hmac(PERM.hookKey, `mc-server:${body.nonce}`);
   return send(res, 200, JSON.stringify({ proof }), "application/json; charset=utf-8");
 }
 
 async function permAsk(req, res) {
-  if (!keyOk(req, "x-mc-token", PERM.hookKey)) return send(res, 403, "chiave non valida");
   // Registrato subito: se l'hook chiude durante le letture qui sotto, la richiesta non entra in attesa.
   let closed = false;
   res.on("close", () => { closed = true; });
   const body = await readJsonBody(req);
-  if (!body || typeof body !== "object") return send(res, 400, "JSON non valido");
+  // La chiave dell'hook non viaggia: l'hook firma il corpo (che contiene il suo nonce) con HMAC.
+  if (!body || !hexEqual(req.headers["x-mc-auth"], hmac(PERM.hookKey, `mc-hook:${body[RAW]}`))) return send(res, 403, "firma non valida");
+  if (typeof body.nonce !== "string" || !/^[0-9a-f]{32,128}$/.test(body.nonce)) return send(res, 400, "nonce non valido");
+  const nobody = () => send(res, 200, JSON.stringify({ behavior: null }), "application/json; charset=utf-8");
+  // scanExclude vale anche qui: un progetto escluso non compare nel pannello, nemmeno con le sue richieste.
+  if (body.cwd) {
+    const { root } = await resolveProject(String(body.cwd)).catch(() => ({ root: "" }));
+    if (root && (CFG.scanExclude || []).some((ex) => normPath(ex) === normPath(root))) return nobody();
+  }
   const sessions = await readSessions().catch(() => []);
   if (closed || res.destroyed) return;
   const sess = sessions.find((s) => s.sessionId && s.sessionId === body.session_id);
   const id = crypto.randomBytes(12).toString("base64url");
   const tool = typeof body.tool_name === "string" ? body.tool_name : "?";
+  const desc = body.tool_input && typeof body.tool_input.description === "string" ? body.tool_input.description : "";
   const item = {
     id, at: Date.now(), until: Date.now() + PERM.waitMs,
     session: sess ? sess.name : "", profile: sess ? sess.profile : "",
     project: body.cwd ? path.basename(String(body.cwd)) : "", cwd: String(body.cwd || ""),
-    tool, description: typeof body.tool_input?.description === "string" ? body.tool_input.description : "",
+    tool, description: desc.length > 300 ? `${desc.slice(0, 300)}…` : desc,
     detail: "", approvable: true, mode: String(body.permission_mode || ""),
   };
   let questions = null;
   if (tool === "AskUserQuestion") {
     questions = parseQuestions(body.tool_input);
-    if (!questions) return send(res, 200, JSON.stringify({ behavior: null }), "application/json; charset=utf-8");
+    if (!questions) return nobody();
     item.kind = "domanda"; item.questions = questions; item.description = "";
   } else {
     item.detail = describeInput(tool, body.tool_input);
@@ -638,38 +657,51 @@ async function permAsk(req, res) {
     }
   }
   let done = false;
-  const finish = (behavior, answers) => {
-    if (done || closed || res.destroyed || Date.now() > item.until) return false;
+  // Unico punto di chiusura. Con una decisione la risposta porta la firma del server (nonce dell'hook +
+  // decisione), cosi' l'hook accetta solo una decisione di questo server per questa richiesta.
+  const end = (behavior, answers) => {
+    if (done) return false;
     done = true;
     clearTimeout(timer);
     PERM.pending.delete(id);
-    send(res, 200, JSON.stringify(answers ? { behavior, answers } : { behavior }), "application/json; charset=utf-8");
+    if (closed || res.destroyed) return false;
+    if (!behavior) { nobody(); return true; }
+    const decision = answers ? { behavior, answers } : { behavior };
+    const mac = hmac(PERM.hookKey, `mc-decisione:${body.nonce}:${JSON.stringify(decision)}`);
+    send(res, 200, JSON.stringify({ ...decision, mac }), "application/json; charset=utf-8");
     return true;
   };
-  const drop = () => { if (!done) { done = true; clearTimeout(timer); PERM.pending.delete(id); } };
-  const timer = setTimeout(() => { if (!done) { drop(); if (!res.destroyed) send(res, 200, JSON.stringify({ behavior: null }), "application/json; charset=utf-8"); } }, PERM.waitMs);
-  res.on("close", drop);
-  PERM.pending.set(id, { item, finish, drop, questions, sessionId: typeof body.session_id === "string" ? body.session_id : "", seenWaiting: false });
-  watchPending();
+  const timer = setTimeout(() => end(null), PERM.waitMs);
+  res.on("close", () => end(null));
+  // Per togliere la scheda quando si risponde nel terminale serve la sessione viva (pid + profilo) di adesso.
+  const watch = sess ? { sessionId: sess.sessionId, pid: sess.pid, profile: sess.profile, seenWaiting: false, notWaiting: 0 } : null;
+  PERM.pending.set(id, { item, end, questions, watch });
+  if (watch) watchPending();
 }
 
 // Risposta data nel terminale: Claude Code non chiude l'hook, quindi la scheda resterebbe fino al tempo
-// massimo. Se la sessione e' stata vista "waiting" e poi non lo e' piu' (o il suo file sparisce), la
-// richiesta ha avuto risposta altrove: la scheda si toglie e l'hook esce senza decidere.
-// Se lo stato "waiting" non viene mai visto (risposta in meno di un giro), resta il tempo massimo.
+// massimo. Se il file della stessa sessione (stesso sessionId, pid e profilo) e' stato visto "waiting" e poi,
+// per due letture di fila, non lo e' piu', la richiesta ha avuto risposta altrove: la scheda si toglie e
+// l'hook esce senza decidere. Nei casi dubbi (file sparito o illeggibile, piu' richieste della stessa
+// sessione, "waiting" mai visto) non si tocca niente: decide il tempo massimo.
 function watchPending() {
   if (PERM.watcher) return;
   PERM.watcher = setInterval(async () => {
-    if (!PERM.pending.size) { clearInterval(PERM.watcher); PERM.watcher = null; return; }
+    const watched = [...PERM.pending.values()].filter((p) => p.watch);
+    if (!watched.length) { clearInterval(PERM.watcher); PERM.watcher = null; return; }
     if (PERM.watching) return;
     PERM.watching = true;
     try {
       const sessions = await readSessions(false);
-      for (const p of [...PERM.pending.values()]) {
-        if (!p.sessionId) continue;
-        const s = sessions.find((x) => x.sessionId === p.sessionId);
-        if (s && s.status === "waiting") p.seenWaiting = true;
-        else if (p.seenWaiting) p.finish(null);
+      const perSession = new Map();
+      for (const p of watched) perSession.set(p.watch.sessionId, (perSession.get(p.watch.sessionId) || 0) + 1);
+      for (const p of watched) {
+        const w = p.watch;
+        if (perSession.get(w.sessionId) > 1) continue;
+        const s = sessions.find((x) => x.sessionId === w.sessionId && Number(x.pid) === Number(w.pid) && x.profile === w.profile);
+        if (!s) continue;
+        if (s.status === "waiting") { w.seenWaiting = true; w.notWaiting = 0; }
+        else if (w.seenWaiting && ++w.notWaiting >= 2) p.end(null);
       }
     } catch (err) {
       console.error(`permessi: stato sessioni non leggibile (${err.message})`);
@@ -702,8 +734,8 @@ async function permDecide(req, res, id) {
   } else if (body.behavior === "allow" && !p.item.approvable) {
     return send(res, 400, "richiesta troppo lunga: si approva solo dal terminale");
   }
-  const ok = p.finish(body.behavior === "terminale" ? null : body.behavior, answers);
-  if (!ok) { p.drop(); return send(res, 410, "richiesta non piu' in attesa"); }
+  if (Date.now() >= p.item.until) { p.end(null); return send(res, 410, "richiesta scaduta"); }
+  if (!p.end(body.behavior === "terminale" ? null : body.behavior, answers)) return send(res, 410, "richiesta non piu' in attesa");
   return send(res, 200, JSON.stringify({ ok: true }), "application/json; charset=utf-8");
 }
 

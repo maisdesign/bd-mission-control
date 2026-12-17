@@ -5,8 +5,9 @@
 //     "command":"node \"C:/Progetti/bd-mission-control/multi/permesso-hook.mjs\" 8766","timeout":120}]}]}}
 // Argomento: la porta del pannello (default 8766). La chiave la legge da
 // %LOCALAPPDATA%\mission-control\permessi-<porta>.json, creato dal server.
-// Prima di mandare la chiave e il comando verifica che sulla porta ci sia davvero quel server: gli manda
-// una sfida casuale e controlla l'HMAC con la chiave (un altro programma sulla porta non la conosce).
+// Prima di mandare il comando verifica che sulla porta ci sia davvero quel server: gli manda una sfida
+// casuale e controlla l'HMAC con la chiave (un altro programma sulla porta non la conosce). La chiave non
+// viaggia mai: la richiesta e' firmata e la decisione deve tornare firmata dal server.
 // Regola: qualunque problema (server spento o diverso, chiave mancante, tempo scaduto, risposta strana,
 // eccezione) = nessuna decisione: l'hook esce 0 senza scrivere niente e Claude Code chiede nel terminale.
 // Non approva mai da solo.
@@ -30,9 +31,8 @@ if (port < 1 || port > 65535) quiet();
 // il pannello raccoglie le risposte e qui diventano updatedInput.answers ({ "testo domanda": "risposta" }).
 const SKIP = new Set(["ExitPlanMode"]);
 
-function post(pathname, payload, headers = {}) {
+function post(pathname, body, headers = {}) {
   return new Promise((resolve) => {
-    const body = JSON.stringify(payload);
     const req = http.request({
       host: "127.0.0.1", port, path: pathname, method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), ...headers },
@@ -71,16 +71,24 @@ async function main(raw) {
   if (!key || typeof key.hookKey !== "string" || !/^[0-9a-f]{64}$/.test(key.hookKey)) return;
 
   const nonce = crypto.randomBytes(24).toString("hex");
-  const hello = await post("/api/permessi/ciao", { nonce });
+  const hello = await post("/api/permessi/ciao", JSON.stringify({ nonce }));
   const want = crypto.createHmac("sha256", key.hookKey).update(`mc-server:${nonce}`).digest();
   const got = hello && typeof hello.proof === "string" && /^[0-9a-f]{64}$/.test(hello.proof) ? Buffer.from(hello.proof, "hex") : null;
   if (!got || !crypto.timingSafeEqual(got, want)) return;
 
-  const r = await post("/api/permessi/chiedi", {
-    session_id: input.session_id, cwd: input.cwd, permission_mode: input.permission_mode,
+  // La chiave non viaggia: il corpo (con un nonce nuovo) e' firmato; la decisione torna firmata dal server
+  // con lo stesso nonce, cosi' vale solo per questa richiesta e solo se viene da chi conosce la chiave.
+  const nonce2 = crypto.randomBytes(24).toString("hex");
+  const body = JSON.stringify({
+    nonce: nonce2, session_id: input.session_id, cwd: input.cwd, permission_mode: input.permission_mode,
     tool_name: input.tool_name, tool_input: input.tool_input,
-  }, { "X-MC-Token": key.hookKey });
-  if (!r || (r.behavior !== "allow" && r.behavior !== "deny")) return;
+  });
+  const auth = crypto.createHmac("sha256", key.hookKey).update(`mc-hook:${body}`).digest("hex");
+  const r = await post("/api/permessi/chiedi", body, { "X-MC-Auth": auth });
+  if (!r || (r.behavior !== "allow" && r.behavior !== "deny") || typeof r.mac !== "string" || !/^[0-9a-f]{64}$/.test(r.mac)) return;
+  const signed = r.answers !== undefined ? { behavior: r.behavior, answers: r.answers } : { behavior: r.behavior };
+  const macWant = crypto.createHmac("sha256", key.hookKey).update(`mc-decisione:${nonce2}:${JSON.stringify(signed)}`).digest();
+  if (!crypto.timingSafeEqual(Buffer.from(r.mac, "hex"), macWant)) return;
 
   let decision;
   if (input.tool_name === "AskUserQuestion") {

@@ -98,12 +98,17 @@ Security:
 - the server creates two random keys once, in `%LOCALAPPDATA%\mission-control\permessi-<port>.json`
   (outside the repo, kept across restarts): one for the hook, one for the page;
 - before sending anything the hook checks that the server on the port is the real one (HMAC of a random
-  challenge with the hook key), so another program that takes the port gets neither the key nor the command;
+  challenge with the hook key), so another program that takes the port does not get the command; the hook
+  key never travels: the request is signed, and the decision must come back signed for that request;
 - the routes `/api/permessi*` answer only on a loopback connection with `Host` `127.0.0.1` or
   `localhost` and the right port, even when `host` also lists a LAN address; a foreign `Origin` is
   refused; reading the requests and deciding need the page key, a decision also needs an `Origin` header;
 - every response forbids framing by other sites (`frame-ancestors 'self'`, `X-Frame-Options`);
 - the card shows all tool parameters; a request longer than 20000 characters can only be denied or
   left to the terminal; questions with duplicate texts or over-long labels stay in the terminal;
+- projects in `scanExclude` never send their requests to the page;
+- an existing but invalid key file is never overwritten: approvals stay off until you fix or delete it;
 - requests never appear in `/api/state`, because a command or a file can contain secrets;
-- limit: a program running as the same Windows user can read the key file and answer.
+- limit: a program running as the same Windows user can read the key file and answer;
+- limit (until local HTTPS, bead bmc-2yj): while the server is off, a program of another Windows account
+  that takes the port can read the page key from an open tab or from the browser (same origin).
