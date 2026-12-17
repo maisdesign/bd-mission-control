@@ -61,7 +61,37 @@ paths and addresses of one machine). Every key is optional; the defaults are at 
 | `labels` | Map slug → displayed name. |
 | `hideSessions` | `true` hides paths, sessions and the machine name from `/api/state`. |
 | `bd` | Path of the `bd` executable. |
+| `permessi` | `false` turns off answering permission requests and questions from the page (see below). Always off with `hideSessions`. |
+| `permessiAttesaMs` | How long a request stays in the page before it is left to the terminal only (default 90000). |
 | `lite` | `true` serves panels without animations, blur and shadows by default, also for direct panel URLs (`?full=1` overrides). The page switch always sets one mode explicitly. |
 
 Listening on a LAN address exposes project names, bead titles and (unless `hideSessions` is on)
 local paths and session names to anyone on that network. There is no authentication.
+
+## Answer permission requests from the page
+
+With a `PermissionRequest` hook, a Claude Code session also sends its permission requests (Bash,
+file edits, ...) and its `AskUserQuestion` questions to the page. They appear in an amber band at the
+top: **Approva** / **Nega** for a tool, the options plus a free "Altro" field for a question, and
+**Rispondi nel terminale** to leave it to the terminal. The terminal asks at the same time, so the
+first answer wins; after `permessiAttesaMs` the card disappears and only the terminal is left.
+`ExitPlanMode` stays in the terminal. There is no "always allow".
+
+Hook entry for the Claude Code settings of a profile (or a file passed with `claude --settings`):
+
+```json
+{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command",
+  "command":"node \"C:/Progetti/bd-mission-control/multi/permesso-hook.mjs\" 8766","timeout":120}]}]}}
+```
+
+The argument is the port of the page. Any problem (server off, wrong key, timeout) means no decision:
+the hook prints nothing and the terminal asks as usual. It never approves on its own.
+
+Security:
+
+- the routes `/api/permessi*` answer only on a loopback connection with `Host` `127.0.0.1` or
+  `localhost` and the right port, even when `host` also lists a LAN address; a foreign `Origin` is refused;
+- the server creates a random key at each start in `%LOCALAPPDATA%\mission-control\permessi-<port>.json`
+  (outside the repo); the hook and the page must send it; a decision also needs an `Origin` header;
+- requests never appear in `/api/state`, because a command or a file can contain secrets;
+- limit: any program running as the same Windows user can read the key and answer.

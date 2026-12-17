@@ -107,6 +107,28 @@
   .switch .hint { color: var(--muted); }
   .empty { color: var(--text-2); font-size: 14px; padding: 24px; border: 1px dashed var(--line); border-radius: 8px; }
   .err { color: var(--red); }
+  /* Richieste di permesso delle sessioni (bmc-kve) */
+  #permessi { display: none; flex-direction: column; gap: 10px; padding: 12px 18px; background: rgba(255, 184, 0, 0.07); border-bottom: 1px solid rgba(255, 184, 0, 0.4); max-height: 45vh; overflow: auto; position: relative; z-index: 1; }
+  #permessi.on { display: flex; }
+  .perm { border: 1px solid rgba(255, 184, 0, 0.45); border-radius: 8px; padding: 10px 12px; background: var(--card); }
+  .perm .ph { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; color: var(--text-2); }
+  .perm .ph b { color: var(--amber); }
+  .perm .ph code { font-family: var(--mono); color: var(--text); }
+  .perm pre { margin: 8px 0; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-family: var(--mono); font-size: 12px; color: var(--text); background: rgba(0, 0, 0, 0.35); padding: 8px; border-radius: 6px; }
+  .perm .pa { display: flex; gap: 10px; align-items: center; font-size: 12px; color: var(--text-2); }
+  .perm button { font: inherit; font-size: 13px; padding: 5px 16px; border-radius: 6px; cursor: pointer; border: 1px solid; background: transparent; }
+  .perm button:disabled { opacity: 0.5; cursor: default; }
+  .perm .ok { color: var(--green); border-color: var(--green); }
+  .perm .no { color: var(--red); border-color: var(--red); }
+  .perm .term { color: var(--text-2); border-color: var(--muted); }
+  .perm fieldset.q { border: 1px solid var(--line); border-radius: 6px; margin: 8px 0; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+  .perm fieldset.q legend { font-size: 13px; color: var(--text); padding: 0 4px; }
+  .perm fieldset.q legend code { font-family: var(--mono); color: var(--amber); }
+  .perm .opt { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; cursor: pointer; }
+  .perm .opt span { display: flex; flex-direction: column; }
+  .perm .opt small, .perm legend small { color: var(--muted); font-size: 12px; }
+  .perm .altro { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.35); color: var(--text); }
+  .perm .left { color: var(--muted); font-family: var(--mono); font-size: 11px; margin-left: auto; }
 </style>
 </head>
 <body>
@@ -121,6 +143,7 @@
   </label>
   <div class="meta"><button id="fx" type="button" title="Animazioni, sfocature e ombre dei pannelli. Spente consumano meno RAM.">animazioni</button><span id="conn">…</span><span id="clock"></span></div>
 </header>
+<section id="permessi" aria-live="polite" aria-label="Richieste di permesso delle sessioni"></section>
 <main id="views">
   <section id="overview" class="view active" role="tabpanel"><div class="empty">Lettura delle sessioni e dei tracker bd…</div></section>
 </main>
@@ -345,8 +368,7 @@
       lastOk = Date.now();
       renderTabs();
       renderOverview();
-      const waiting = state.projects.filter((p) => topStatus(p) === "waiting").length;
-      document.title = waiting ? `(${waiting}) Mission Control` : "Mission Control";
+      setTitle();
     } catch (e) { console.warn("poll fallito", e); }
     updateConn();
   }
@@ -362,6 +384,107 @@
     const t = tabsEl.querySelectorAll(".tab")[Number(e.key)];
     if (t) { e.preventDefault(); select(t.dataset.slug); }
   });
+  // --- Richieste di permesso delle sessioni (bmc-kve) ---
+  // Il server le espone solo a 127.0.0.1/localhost; aperta da un altro indirizzo la pagina riceve 403 e smette.
+  const permEl = document.getElementById("permessi");
+  let permToken = "", permItems = [], permSkew = 0, permKey = "", permTimer = null, permById = new Map();
+  function setTitle() {
+    const waiting = state ? state.projects.filter((p) => topStatus(p) === "waiting").length : 0;
+    const t = permItems.length ? `[${permItems.length} permessi] ` : "";
+    document.title = waiting ? `${t}(${waiting}) Mission Control` : `${t}Mission Control`;
+  }
+  async function pollPerm() {
+    try {
+      const r = await fetch("/api/permessi", { cache: "no-store" });
+      if (r.status === 403 || r.status === 404) { clearInterval(permTimer); permItems = []; renderPerm(); return; }
+      if (!r.ok) throw new Error(r.status);
+      const d = await r.json();
+      permToken = d.token; permItems = d.items || []; permSkew = Date.now() - d.now;
+    } catch (e) { console.warn("permessi", e); permItems = []; }
+    renderPerm();
+  }
+  function permCard(i) {
+    const head = `<div class="ph"><b>${esc(i.session || "sessione")}</b><span>${esc(i.project)}</span>${i.kind === "domanda" ? "<span>fa una domanda</span>" : `<span>chiede <code>${esc(i.tool)}</code></span>`}${i.description ? `<span>${esc(i.description)}</span>` : ""}<span class="left" data-until="${Number(i.until) || 0}"></span></div>`;
+    if (i.kind !== "domanda") {
+      return `${head}<pre>${esc(i.detail)}</pre>
+        <div class="pa"><button type="button" class="ok" data-b="allow">Approva</button><button type="button" class="no" data-b="deny">Nega</button><button type="button" class="term" data-b="terminale">Rispondi nel terminale</button><span class="pmsg"></span></div>`;
+    }
+    const qs = (i.questions || []).map((q, qi) => {
+      const type = q.multiSelect ? "checkbox" : "radio";
+      const name = `q-${esc(i.id)}-${qi}`;
+      const opts = q.options.map((o, oi) => `<label class="opt"><input type="${type}" name="${name}" value="${oi}"><span><b>${esc(o.label)}</b>${o.description ? `<small>${esc(o.description)}</small>` : ""}</span></label>`).join("");
+      return `<fieldset class="q" data-qi="${qi}"><legend>${q.header ? `<code>${esc(q.header)}</code> ` : ""}${esc(q.question)}${q.multiSelect ? " <small>(anche piu' di una)</small>" : ""}</legend>${opts}<input type="text" class="altro" placeholder="Altro: scrivi una risposta tua" maxlength="2000"></fieldset>`;
+    }).join("");
+    return `${head}${qs}<div class="pa"><button type="button" class="ok" data-b="allow">Invia risposte</button><button type="button" class="term" data-b="terminale">Rispondi nel terminale</button><span class="pmsg"></span></div>`;
+  }
+  function renderPerm() {
+    permEl.classList.toggle("on", permItems.length > 0);
+    const key = permItems.map((i) => i.id).join(",");
+    if (key !== permKey) {
+      permKey = key;
+      // Aggiorna per id: le schede gia' presenti restano (con le scelte fatte), le altre si tolgono o si aggiungono.
+      const keep = new Map([...permEl.querySelectorAll(".perm")].map((el) => [el.dataset.id, el]));
+      const items = new Map(permItems.map((i) => [i.id, i]));
+      for (const [id, el] of keep) if (!items.has(id)) { el.remove(); keep.delete(id); }
+      for (const i of permItems) {
+        let el = keep.get(i.id);
+        if (!el) { el = document.createElement("article"); el.className = "perm"; el.dataset.id = i.id; el.innerHTML = permCard(i); }
+        permEl.appendChild(el);
+      }
+      permById = items;
+    }
+    tickPerm();
+    setTitle();
+  }
+  function tickPerm() {
+    for (const el of permEl.querySelectorAll("[data-until]")) {
+      const s = Math.max(0, Math.round((Number(el.dataset.until) - (Date.now() - permSkew)) / 1000));
+      el.textContent = s ? `${s} s, poi decide il terminale` : "decide il terminale";
+    }
+  }
+  function collectAnswers(card, item) {
+    const answers = {};
+    for (const fs of card.querySelectorAll("fieldset.q")) {
+      const q = item.questions[Number(fs.dataset.qi)];
+      const picked = [...fs.querySelectorAll("input:checked")].map((x) => q.options[Number(x.value)].label);
+      const altro = fs.querySelector(".altro").value.trim();
+      if (altro) picked.push(altro);
+      if (!picked.length) return null;
+      answers[q.question] = picked.join(", ");
+    }
+    return answers;
+  }
+  permEl.addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-b]");
+    if (!b) return;
+    const card = b.closest(".perm");
+    const item = permById.get(card.dataset.id);
+    const msg = card.querySelector(".pmsg");
+    const payload = { behavior: b.dataset.b };
+    if (item && item.kind === "domanda" && b.dataset.b === "allow") {
+      payload.answers = collectAnswers(card, item);
+      if (!payload.answers) { msg.textContent = "rispondi a tutte le domande (opzione o Altro)"; return; }
+    }
+    const buttons = card.querySelectorAll("button");
+    for (const x of buttons) x.disabled = true;
+    try {
+      const r = await fetch(`/api/permessi/${encodeURIComponent(card.dataset.id)}`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-MC-Token": permToken },
+        body: JSON.stringify(payload),
+      });
+      msg.textContent = r.ok ? ({ allow: item && item.kind === "domanda" ? "risposte inviate" : "approvato", deny: "negato", terminale: "lasciata al terminale" }[b.dataset.b])
+        : r.status === 410 ? "non piu' in attesa (risposto nel terminale o tempo scaduto)" : `errore ${r.status}, riprova`;
+      if (!r.ok && r.status !== 410) for (const x of buttons) x.disabled = false;
+    } catch {
+      msg.textContent = "server non raggiungibile, riprova";
+      for (const x of buttons) x.disabled = false;
+    }
+    setTimeout(pollPerm, 400);
+  });
+  pollPerm();
+  permTimer = setInterval(pollPerm, 1500);
+  setInterval(tickPerm, 1000);
+
   poll();
   setInterval(poll, POLL_MS);
   setInterval(updateConn, 1000);

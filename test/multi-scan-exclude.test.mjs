@@ -45,6 +45,8 @@ async function stateRoots(t, { trackers = ['alpha', join('group', 'beta')], conf
     sessionRoots: [join(dir, 'sessions')],
     scanRoots: [base],
     bd: join(dir, 'no-such-bd'),
+    // Le richieste di permesso scriverebbero la chiave nel vero %LOCALAPPDATA%: qui non servono.
+    permessi: false,
     ...config(base),
   };
   await writeFile(join(app, 'mission-control.config.json'), JSON.stringify(settings), 'utf8');
