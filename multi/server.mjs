@@ -726,7 +726,9 @@ function watchPending() {
         if (!w) continue;
         if (!pidAlive(w.pid)) { w.dead = true; if (++w.gone >= 2) p.end(null); } else { w.dead = false; w.gone = 0; }
       }
-      const sessions = await readSessions(false);
+      // Come in permAsk: i file di processi sicuramente spariti (sessione terminata che ha lasciato il file) non
+      // contano, ne' per l'univocita' ne' per l'associazione tardiva.
+      const sessions = (await readSessions(false)).filter((x) => !validPid(x.pid) || pidAlive(x.pid));
       // Contate dopo la lettura e su tutte le richieste in attesa (anche quelle senza controllo).
       const perSession = new Map();
       for (const p of PERM.pending.values()) if (p.sid) perSession.set(p.sid, (perSession.get(p.sid) || 0) + 1);

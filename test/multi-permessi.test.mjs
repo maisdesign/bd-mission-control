@@ -457,13 +457,15 @@ for (const [name, content] of [
 test('permessi: la scheda porta profilo e percorso; due sessioni con lo stesso id = nessuna chiusura automatica', async (t) => {
   const { port, env, sessions } = await startServer(t);
   const w = (pid, status) => writeFile(join(sessions, `${pid}.json`), JSON.stringify({ pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Doppia', status }));
-  await w(5001, 'waiting'); await w(5002, 'waiting');
+  // Due processi vivi: i file di processi spariti non contano per l'univocita'.
+  const p1 = fakeSession(t).pid, p2 = fakeSession(t).pid;
+  await w(p1, 'waiting'); await w(p2, 'waiting');
   const hook = runHook(port, env, askInput());
   const d = await waitItems(port);
   assert.equal(d.items[0].cwd, join(tmpdir(), 'ProgettoProva'));
   assert.equal(d.items[0].session, '', 'id non univoco: nessun nome scelto a caso');
   await new Promise((s) => setTimeout(s, 1500));
-  await w(5001, 'busy'); await w(5002, 'busy');
+  await w(p1, 'busy'); await w(p2, 'busy');
   await new Promise((s) => setTimeout(s, 3000));
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1);
   await decide(port, d.items[0].id, d.token, 'deny');
@@ -494,7 +496,7 @@ test('permessi: un secondo file con lo stesso id comparso dopo blocca la chiusur
   const d = await waitItems(port);
   assert.equal(d.items[0].session, 'Una');
   await new Promise((s) => setTimeout(s, 1500));
-  await w(6002, 'busy');
+  await w(fakeSession(t).pid, 'busy'); // processo vivo: i file di processi spariti non contano
   await w(process.pid, 'busy');
   await new Promise((s) => setTimeout(s, 3000));
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1);
@@ -692,4 +694,20 @@ test('permessi: con un secondo file comparso dopo, la chiusura della sessione as
   await a.close();
   assert.deepEqual(await hook, { code: 0, out: '' });
   assert.equal((await itemsNow(port)).length, 0);
+});
+
+test('permessi: con il file rimasto di una sessione terminata la risposta nel terminale toglie la scheda', { timeout: 20000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true });
+  await new Promise((ok) => dead.once('exit', ok));
+  await writeFile(join(sessions, `${dead.pid}.json`), JSON.stringify({ pid: dead.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Vecchia', status: 'waiting' }));
+  const file = join(sessions, `${process.pid}.json`);
+  const sess = { pid: process.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Ripresa', status: 'waiting' };
+  await writeFile(file, JSON.stringify(sess));
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].session, 'Ripresa');
+  await new Promise((s) => setTimeout(s, 1500));
+  await writeFile(file, JSON.stringify({ ...sess, status: 'busy' }));
+  assert.deepEqual(await hook, { code: 0, out: '' });
 });
