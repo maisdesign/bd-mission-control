@@ -2,7 +2,7 @@
 // Hook PermissionRequest di Claude Code (bmc-kve): manda la richiesta di permesso (o la domanda di
 // AskUserQuestion) al pannello Mission Control e aspetta la risposta. Uso nelle impostazioni di Claude Code:
 //   {"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command",
-//     "command":"node \"C:/Progetti/bd-mission-control/multi/permesso-hook.mjs\" 8766","timeout":120}]}]}}
+//     "command":"node \"C:/Progetti/bd-mission-control/multi/permesso-hook.mjs\" 8766","timeout":86400}]}]}}
 // Argomento: la porta del pannello (default 8766). La chiave la legge da
 // %LOCALAPPDATA%\mission-control\permessi-<porta>.json, creato dal server.
 // Prima di mandare il comando verifica che sulla porta ci sia davvero quel server: gli manda una sfida
@@ -23,7 +23,9 @@ const MAX_OUT = 256 * 1024;
 const quiet = () => process.exit(0);
 process.on("uncaughtException", quiet);
 process.on("unhandledRejection", quiet);
-setTimeout(quiet, 115000).unref();
+// Limite di sicurezza: poco meno del timeout di 86400 s nelle impostazioni. L'attesa vera la decide il server
+// (permessiAttesaMs; 0 = finche' qualcuno risponde, dal pannello o dal terminale).
+setTimeout(quiet, 86340000).unref();
 
 const port = /^\d{1,5}$/.test(process.argv[2] || "") ? Number(process.argv[2]) : 8766;
 if (port < 1 || port > 65535) quiet();

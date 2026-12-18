@@ -60,7 +60,7 @@ function loadConfig() {
     // permesso-hook.mjs). Solo su 127.0.0.1/localhost; spente se hideSessions e' true.
     permessi: true,
     // Quanto il server tiene aperta una richiesta prima di rispondere "nessuna decisione" (torna il terminale).
-    permessiAttesaMs: 90000,
+    permessiAttesaMs: 0,
   };
   const file = path.join(HERE, "mission-control.config.json");
   if (!fs.existsSync(file)) return defaults;
@@ -493,7 +493,8 @@ async function projectConfigJs(root, label, epicTitle) {
 // Limite: un programma che gira con lo stesso utente di Windows puo' leggere il file delle chiavi.
 const PERM = {
   enabled: CFG.permessi !== false && !CFG.hideSessions,
-  waitMs: Math.max(5000, Number(CFG.permessiAttesaMs) || 90000),
+  // 0 (default) = nessun limite: la scheda resta finche' qualcuno risponde, dal pannello o dal terminale.
+  waitMs: Number(CFG.permessiAttesaMs) > 0 ? Math.max(5000, Number(CFG.permessiAttesaMs)) : 0,
   hookKey: "", pageKey: "", ready: false,
   pending: new Map(),
 };
@@ -646,7 +647,7 @@ async function permAsk(req, res) {
   const tool = typeof body.tool_name === "string" ? body.tool_name : "?";
   const desc = body.tool_input && typeof body.tool_input.description === "string" ? body.tool_input.description : "";
   const item = {
-    id, at: Date.now(), until: Date.now() + PERM.waitMs,
+    id, at: Date.now(), until: PERM.waitMs ? Date.now() + PERM.waitMs : 0,
     session: sess ? sess.name : "", profile: sess ? sess.profile : "",
     project: body.cwd ? path.basename(String(body.cwd)) : "", cwd: String(body.cwd || ""),
     tool, description: desc.length > 300 ? `${desc.slice(0, 300)}…` : desc,
@@ -679,10 +680,10 @@ async function permAsk(req, res) {
     send(res, 200, JSON.stringify({ ...decision, mac }), "application/json; charset=utf-8");
     return true;
   };
-  const timer = setTimeout(() => end(null), PERM.waitMs);
+  const timer = PERM.waitMs ? setTimeout(() => end(null), PERM.waitMs) : null;
   res.on("close", () => end(null));
   // Per togliere la scheda quando si risponde nel terminale serve la sessione viva (pid + profilo) di adesso.
-  const watch = sess ? { sessionId: sess.sessionId, pid: sess.pid, profile: sess.profile, seenWaiting: false, notWaiting: 0 } : null;
+  const watch = sess ? { sessionId: sess.sessionId, pid: sess.pid, profile: sess.profile, seenWaiting: false, notWaiting: 0, gone: 0 } : null;
   PERM.pending.set(id, { item, end, questions, watch, sid: typeof body.session_id === "string" ? body.session_id : "" });
   if (watch) watchPending();
 }
@@ -690,8 +691,16 @@ async function permAsk(req, res) {
 // Risposta data nel terminale: Claude Code non chiude l'hook, quindi la scheda resterebbe fino al tempo
 // massimo. Se il file della stessa sessione (stesso sessionId, pid e profilo) e' stato visto "waiting" e poi,
 // per due letture di fila, non lo e' piu', la richiesta ha avuto risposta altrove: la scheda si toglie e
-// l'hook esce senza decidere. Nei casi dubbi (file sparito o illeggibile, piu' richieste della stessa
-// sessione, "waiting" mai visto) non si tocca niente: decide il tempo massimo.
+// l'hook esce senza decidere. Anche il processo della sessione sparito (sessione chiusa) toglie la scheda.
+// Nei casi dubbi (file sparito con il processo vivo, file illeggibile, piu' richieste o piu' file della stessa
+// sessione, "waiting" mai visto) non si tocca niente: decide il tempo massimo (permessiAttesaMs; 0 = nessuno,
+// resta solo il limite di sicurezza dell'hook).
+function pidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return true;
+  try { process.kill(n, 0); return true; } catch (err) { return err.code === "EPERM"; }
+}
+
 function watchPending() {
   if (PERM.watcher) return;
   PERM.watcher = setInterval(async () => {
@@ -710,6 +719,10 @@ function watchPending() {
         if (perSession.get(w.sessionId) > 1) { w.notWaiting = 0; continue; }
         // Univocita' anche qui: piu' file con lo stesso id (anche comparsi dopo) = nessuna chiusura automatica.
         const same = sessions.filter((x) => x.sessionId === w.sessionId);
+        if (same.length > 1) { w.notWaiting = 0; w.gone = 0; continue; }
+        // Processo della sessione sparito (chiusa o terminata, anche senza file): due letture di fila e la scheda si toglie.
+        if (!pidAlive(w.pid)) { if (++w.gone >= 2) p.end(null); continue; }
+        w.gone = 0;
         const s = same.length === 1 && Number(same[0].pid) === Number(w.pid) && same[0].profile === w.profile ? same[0] : null;
         if (!s) { w.notWaiting = 0; continue; }
         if (s.status === "waiting") { w.seenWaiting = true; w.notWaiting = 0; }
@@ -747,7 +760,7 @@ async function permDecide(req, res, id) {
   } else if (body.behavior === "allow" && !p.item.approvable) {
     return send(res, 400, "richiesta troppo lunga: si approva solo dal terminale");
   }
-  if (Date.now() >= p.item.until) { p.end(null); return send(res, 410, "richiesta scaduta"); }
+  if (p.item.until && Date.now() >= p.item.until) { p.end(null); return send(res, 410, "richiesta scaduta"); }
   if (!p.end(body.behavior === "terminale" ? null : body.behavior, answers)) return send(res, 410, "richiesta non piu' in attesa");
   return send(res, 200, JSON.stringify({ ok: true }), "application/json; charset=utf-8");
 }

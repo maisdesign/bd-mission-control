@@ -460,6 +460,7 @@
   }
   function tickPerm() {
     for (const el of permEl.querySelectorAll("[data-until]")) {
+      if (!Number(el.dataset.until)) { el.textContent = "senza scadenza: vale la prima risposta, qui o nel terminale"; continue; }
       const s = Math.max(0, Math.round((Number(el.dataset.until) - (Date.now() - permSkew)) / 1000));
       el.textContent = s ? `${s} s, poi decide il terminale` : "decide il terminale";
     }

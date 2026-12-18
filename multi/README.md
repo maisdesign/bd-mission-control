@@ -62,7 +62,7 @@ paths and addresses of one machine). Every key is optional; the defaults are at 
 | `hideSessions` | `true` hides paths, sessions and the machine name from `/api/state`. |
 | `bd` | Path of the `bd` executable. |
 | `permessi` | `false` turns off answering permission requests and questions from the page (see below). Always off with `hideSessions`. |
-| `permessiAttesaMs` | How long a request stays in the page before it is left to the terminal only (default 90000). |
+| `permessiAttesaMs` | How long a request stays in the page before it is left to the terminal only. Default 0 = no limit: it stays as long as the terminal would wait. |
 | `lite` | `true` serves panels without animations, blur and shadows by default, also for direct panel URLs (`?full=1` overrides). The page switch always sets one mode explicitly. |
 
 Listening on a LAN address exposes project names, bead titles and (unless `hideSessions` is on)
@@ -75,15 +75,18 @@ file edits, ...) and its `AskUserQuestion` questions to the page. They appear in
 top: **Approva** / **Nega** for a tool, the options plus a free "Altro" field for a question, and
 **Rispondi nel terminale** to leave it to the terminal. The terminal asks at the same time, so the
 first answer wins. Claude Code does not stop the hook when you answer in the terminal, so the server
-watches the session file: once the session was "waiting" and is no longer, the card disappears. After
-`permessiAttesaMs` the card disappears anyway and only the terminal is left.
+watches the session file: once the session was "waiting" and is no longer, the card disappears. It also
+disappears when the session's process is gone (session closed). With `permessiAttesaMs` above 0 the card
+disappears after that time anyway and only the terminal is left; with the default 0 it waits like the
+terminal. The hook stops by itself just under its 24 h `timeout` (86400 s): Claude Code documents a 600 s
+default but no maximum.
 `ExitPlanMode` stays in the terminal. There is no "always allow".
 
 Hook entry for the Claude Code settings of a profile (or a file passed with `claude --settings`):
 
 ```json
 {"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command",
-  "command":"node \"C:/Progetti/bd-mission-control/multi/permesso-hook.mjs\" 8766","timeout":120}]}]}}
+  "command":"node \"C:/Progetti/bd-mission-control/multi/permesso-hook.mjs\" 8766","timeout":86400}]}]}}
 ```
 
 The argument is the port of the page. Any problem (server off or not the real one, wrong key, timeout)

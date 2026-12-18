@@ -260,7 +260,7 @@ test('permessi: con hideSessions le rotte non esistono e il file della chiave no
 test('permessi: risposta data nel terminale (la sessione esce da "waiting") toglie la scheda', async (t) => {
   const { port, env, sessions } = await startServer(t);
   const file = join(sessions, '4242.json');
-  const sess = (status) => writeFile(file, JSON.stringify({ pid: 4242, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prova', status }));
+  const sess = (status) => writeFile(file, JSON.stringify({ pid: process.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prova', status }));
   await sess('busy');
   const hook = runHook(port, env, askInput());
   await waitItems(port);
@@ -409,7 +409,7 @@ test('permessi: richieste di un progetto escluso non arrivano al pannello', { ti
 test('permessi: casi dubbi del controllo terminale lasciano la scheda (file sparito, due richieste)', async (t) => {
   const { port, env, sessions } = await startServer(t);
   const file = join(sessions, '4243.json');
-  const sess = (status) => writeFile(file, JSON.stringify({ pid: 4243, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prova', status }));
+  const sess = (status) => writeFile(file, JSON.stringify({ pid: process.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prova', status }));
   await sess('waiting');
   const h1 = runHook(port, env, askInput('Bash', { command: 'uno' }));
   const h2 = runHook(port, env, askInput('Bash', { command: 'due' }));
@@ -488,15 +488,46 @@ test('permessi: una domanda con campi non mostrati (preview) resta al terminale'
 test('permessi: un secondo file con lo stesso id comparso dopo blocca la chiusura automatica', async (t) => {
   const { port, env, sessions } = await startServer(t);
   const w = (pid, status) => writeFile(join(sessions, `${pid}.json`), JSON.stringify({ pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Una', status }));
-  await w(6001, 'waiting');
+  // Sessione con processo vivo (quello dei test): la chiusura non deve venire dal processo sparito.
+  await w(process.pid, 'waiting');
   const hook = runHook(port, env, askInput());
   const d = await waitItems(port);
   assert.equal(d.items[0].session, 'Una');
   await new Promise((s) => setTimeout(s, 1500));
   await w(6002, 'busy');
-  await w(6001, 'busy');
+  await w(process.pid, 'busy');
   await new Promise((s) => setTimeout(s, 3000));
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1);
   await decide(port, d.items[0].id, d.token, 'deny');
   await hook;
+});
+
+test('permessi: senza permessiAttesaMs la richiesta resta senza scadenza', { timeout: 20000 }, async (t) => {
+  const { port, env } = await startServer(t);
+  let ended = false;
+  const hook = runHook(port, env, askInput()).then((r) => { ended = true; return r; });
+  const d = await waitItems(port);
+  assert.equal(d.items[0].until, 0, 'nessuna scadenza');
+  await new Promise((s) => setTimeout(s, 7000));
+  assert.equal(ended, false, "l'hook aspetta ancora");
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1);
+  assert.equal((await decide(port, d.items[0].id, d.token, 'deny')).status, 200);
+  assert.match((await hook).out, /"deny"/);
+});
+
+test('permessi: sessione chiusa (processo sparito) toglie la scheda', { timeout: 20000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const fake = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  const gone = new Promise((ok) => fake.once('exit', ok));
+  t.after(async () => { if (fake.exitCode === null && fake.signalCode === null) fake.kill(); await gone; });
+  await writeFile(join(sessions, `${fake.pid}.json`), JSON.stringify({ pid: fake.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Chiusa', status: 'waiting' }));
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].session, 'Chiusa');
+  await new Promise((s) => setTimeout(s, 2500));
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 1, 'processo vivo: la scheda resta');
+  fake.kill();
+  await gone;
+  assert.deepEqual(await hook, { code: 0, out: '' });
+  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
 });
