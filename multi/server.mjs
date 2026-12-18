@@ -689,9 +689,14 @@ async function permAsk(req, res) {
   res.on("close", () => end(null));
   // Per togliere la scheda quando si risponde nel terminale serve la sessione viva (pid + profilo) di adesso.
   const watch = sess && validPid(sess.pid) ? newWatch(sess) : null;
+  // Una richiesta nuova della stessa sessione sostituisce la scheda precedente (decisione di Marco, 18/12): di
+  // solito la precedente ha gia' avuto risposta nel terminale e la sessione e' passata alla successiva. Se non
+  // l'aveva avuta (raro: subagenti in parallelo), il suo hook esce senza decidere e si risponde nel terminale.
+  const sid = typeof body.session_id === "string" ? body.session_id : "";
+  if (sid) for (const old of [...PERM.pending.values()]) if (old.sid === sid) old.end(null);
   // Associazione piu' tardi solo se adesso non c'e' nessun file con questo id (vedi watchPending).
   const late = !watch && typeof body.session_id === "string" && body.session_id && !matches.length;
-  PERM.pending.set(id, { item, end, questions, watch, sid: typeof body.session_id === "string" ? body.session_id : "", late });
+  PERM.pending.set(id, { item, end, questions, watch, sid, late });
   if (watch || late) watchPending();
 }
 
@@ -751,7 +756,7 @@ function watchPending() {
         if (perSession.get(w.sessionId) > 1) { w.notWaiting = 0; continue; }
         // Univocita' anche qui: piu' file con lo stesso id (anche comparsi dopo) = nessuna chiusura dal terminale.
         const same = sessions.filter((x) => x.sessionId === w.sessionId);
-        const s = same.length === 1 && Number(same[0].pid) === Number(w.pid) && same[0].profile === w.profile ? same[0] : null;
+        const s = same.length === 1 && validPid(same[0].pid) && Number(same[0].pid) === w.pid && same[0].profile === w.profile ? same[0] : null;
         if (!s) { w.notWaiting = 0; continue; }
         if (s.status === "waiting") { w.seenWaiting = true; w.notWaiting = 0; }
         else if (["busy", "idle", "shell"].includes(s.status)) { if (w.seenWaiting && ++w.notWaiting >= 2) p.end(null); }

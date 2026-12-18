@@ -257,7 +257,7 @@ test('permessi: con hideSessions le rotte non esistono e il file della chiave no
   await assert.rejects(readFile(keyFile));
 });
 
-test('permessi: risposta data nel terminale (la sessione esce da "waiting") toglie la scheda', async (t) => {
+test('permessi: risposta data nel terminale (la sessione esce da "waiting") toglie la scheda', { timeout: 20000 }, async (t) => {
   const { port, env, sessions } = await startServer(t);
   const file = join(sessions, '4242.json');
   const sess = (status) => writeFile(file, JSON.stringify({ pid: process.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prova', status }));
@@ -406,19 +406,21 @@ test('permessi: richieste di un progetto escluso non arrivano al pannello', { ti
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
 });
 
-test('permessi: casi dubbi del controllo terminale lasciano la scheda (file sparito, due richieste)', async (t) => {
+test('permessi: richiesta nuova della stessa sessione sostituisce la scheda; file sparito lascia la scheda', { timeout: 25000 }, async (t) => {
   const { port, env, sessions } = await startServer(t);
   const file = join(sessions, '4243.json');
   const sess = (status) => writeFile(file, JSON.stringify({ pid: process.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prova', status }));
   await sess('waiting');
   const h1 = runHook(port, env, askInput('Bash', { command: 'uno' }));
+  await waitItems(port);
+  // Risposta nel terminale e subito la richiesta successiva, prima che il controllo se ne accorga.
   const h2 = runHook(port, env, askInput('Bash', { command: 'due' }));
-  const d = await waitItems(port, 2);
+  assert.deepEqual(await h1, { code: 0, out: '' }, 'la scheda precedente si toglie e il suo hook esce senza decidere');
+  const now = await itemsNow(port);
+  assert.equal(now.length, 1);
+  assert.equal(now[0].detail, 'due');
   await sess('busy');
-  await new Promise((s) => setTimeout(s, 3000));
-  assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 2, 'due richieste della stessa sessione: nessuna chiusura automatica');
-  for (const it of d.items) await decide(port, it.id, d.token, 'deny');
-  await Promise.all([h1, h2]);
+  assert.deepEqual(await h2, { code: 0, out: '' }, 'la scheda rimasta segue le regole normali');
   await sess('waiting');
   const h3 = runHook(port, env, askInput());
   await waitItems(port);
@@ -543,18 +545,19 @@ function fakeSession(t) {
 }
 const itemsNow = async (port) => JSON.parse((await raw(port, { path: '/api/permessi' })).body).items;
 
-test('permessi: sessione chiusa toglie le schede anche con due richieste o con il file sparito', { timeout: 25000 }, async (t) => {
+test('permessi: sessione chiusa toglie la scheda anche dopo una sostituzione o con il file sparito', { timeout: 25000 }, async (t) => {
   const { port, env, sessions } = await startServer(t);
   const a = fakeSession(t);
   const fa = join(sessions, `${a.pid}.json`);
   await writeFile(fa, JSON.stringify({ pid: a.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Due', status: 'waiting' }));
   const h1 = runHook(port, env, askInput('Bash', { command: 'uno' }));
+  await waitItems(port);
   const h2 = runHook(port, env, askInput('Bash', { command: 'due' }));
-  await waitItems(port, 2);
+  assert.deepEqual(await h1, { code: 0, out: '' });
   await new Promise((s) => setTimeout(s, 2500));
-  assert.equal((await itemsNow(port)).length, 2, 'processo vivo: le schede restano');
+  assert.equal((await itemsNow(port)).length, 1, 'processo vivo: la scheda resta');
   await a.close();
-  assert.deepEqual(await Promise.all([h1, h2]), [{ code: 0, out: '' }, { code: 0, out: '' }]);
+  assert.deepEqual(await h2, { code: 0, out: '' });
   assert.equal((await itemsNow(port)).length, 0);
 
   await rm(fa); // file rimasto della sessione chiusa: con lo stesso id l'associazione non sarebbe univoca

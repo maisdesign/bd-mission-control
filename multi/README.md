@@ -76,7 +76,8 @@ top: **Approva** / **Nega** for a tool, the options plus a free "Altro" field fo
 **Rispondi nel terminale** to leave it to the terminal. The terminal asks at the same time, so the
 first answer wins. Claude Code does not stop the hook when you answer in the terminal, so the server
 watches the session file: once the session was "waiting" and is no longer, the card disappears. It also
-disappears when the session's process is gone (session closed). With `permessiAttesaMs` above 0 the card
+disappears when the session's process is gone (session closed). A new request from the same session replaces its older card:
+usually the older one was already answered in the terminal; if not, it stays answerable there. With `permessiAttesaMs` above 0 the card
 disappears after that time anyway and only the terminal is left; with the default 0 it waits like the
 terminal. Dropping the card when you answer in the terminal needs the request to be linked to its session
 file (same session id, one file only): when it is not, the card stays until you answer from the page or the
