@@ -601,3 +601,66 @@ test("permessi: un servizio che tace sulla porta non tiene fermo l'hook", { time
   const ms = Date.now() - start;
   assert.ok(ms >= 9000 && ms < 20000, `uscito dopo ${ms} ms`);
 });
+
+test("permessi: se all'arrivo c'era gia' un file con lo stesso id non si associa piu' tardi", { timeout: 25000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const a = fakeSession(t), b = fakeSession(t);
+  const fa = join(sessions, `${a.pid}.json`);
+  await writeFile(fa, JSON.stringify({ pid: a.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'A', status: 'waiting' }));
+  await writeFile(join(sessions, `${b.pid}.json`), JSON.stringify({ pid: b.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'B', status: 'waiting' }));
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].session, '', 'due file con lo stesso id: nessuna associazione');
+  await rm(fa);
+  await new Promise((s) => setTimeout(s, 2500));
+  assert.equal((await itemsNow(port))[0].session, '', 'resta un solo file, ma non si sa chi ha chiesto');
+  await b.close();
+  await new Promise((s) => setTimeout(s, 2500));
+  assert.equal((await itemsNow(port)).length, 1, "la chiusura dell'altra sessione non toglie la scheda");
+  assert.equal((await decide(port, d.items[0].id, d.token, 'deny')).status, 200);
+  assert.match((await hook).out, /deny/);
+});
+
+test('permessi: un file malformato non blocca il controllo della sessione chiusa', { timeout: 20000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  await writeFile(join(sessions, '99999.json'), JSON.stringify({ pid: 99999, sessionId: 'altra', cwd: 5 }));
+  const c = fakeSession(t);
+  await writeFile(join(sessions, `${c.pid}.json`), JSON.stringify({ pid: c.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Buona', status: 'waiting' }));
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].session, 'Buona');
+  await c.close();
+  assert.deepEqual(await hook, { code: 0, out: '' });
+});
+
+test('permessi: risposta nel terminale prima del primo controllo toglie la scheda', { timeout: 25000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t, { permessiControlloMs: 3000 });
+  const file = join(sessions, `${process.pid}.json`);
+  const sess = { pid: process.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Veloce', status: 'waiting' };
+  await writeFile(file, JSON.stringify(sess));
+  const hook = runHook(port, env, askInput());
+  await waitItems(port);
+  await writeFile(file, JSON.stringify({ ...sess, status: 'busy' }));
+  assert.deepEqual(await hook, { code: 0, out: '' });
+});
+
+test("permessi: un servizio che risponde a pezzi lenti non tiene fermo l'hook", { timeout: 25000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bmc-perm-slow-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const timers = new Set();
+  const slow = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    const iv = setInterval(() => res.write(' '), 500);
+    timers.add(iv);
+    res.on('close', () => { clearInterval(iv); timers.delete(iv); });
+  });
+  await new Promise((ok) => slow.listen(0, '127.0.0.1', ok));
+  t.after(() => new Promise((ok) => { for (const iv of timers) clearInterval(iv); slow.closeAllConnections(); slow.close(ok); }));
+  const port = slow.address().port;
+  await mkdir(join(dir, 'mission-control'));
+  await writeFile(join(dir, 'mission-control', `permessi-${port}.json`), JSON.stringify({ hookKey: 'e'.repeat(64), pageKey: 'f'.repeat(64) }));
+  const start = Date.now();
+  assert.deepEqual(await runHook(port, { ...process.env, LOCALAPPDATA: dir }, askInput()), { code: 0, out: '' });
+  const ms = Date.now() - start;
+  assert.ok(ms >= 9000 && ms < 20000, `uscito dopo ${ms} ms`);
+});

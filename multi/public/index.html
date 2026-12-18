@@ -455,6 +455,17 @@
       }
       permById = items;
     }
+    // Nome e profilo possono arrivare dopo (sessione associata piu' tardi): si aggiornano solo quei due campi,
+    // senza rifare la scheda (restano focus e risposte gia' scelte).
+    for (const i of permItems) {
+      const el = permEl.querySelector(`.perm[data-id="${CSS.escape(i.id)}"]`);
+      if (!el) continue;
+      const b = el.querySelector(".ph > b"), w = el.querySelector(".pw");
+      if (b && b.textContent !== (i.session || "sessione")) b.textContent = i.session || "sessione";
+      const pw = `${i.profile ? `<code>${esc(i.profile)}</code> · ` : ""}${esc(i.cwd || "cartella sconosciuta")}`;
+      if (w && w.innerHTML !== pw) w.innerHTML = pw;
+    }
+    permById = new Map(permItems.map((i) => [i.id, i]));
     tickPerm();
     setTitle();
   }

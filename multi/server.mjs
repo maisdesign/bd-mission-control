@@ -385,7 +385,8 @@ async function readSessions(checkAlive = CFG.checkSessionPids !== false) {
         if (!/^\d+\.json$/.test(f)) continue;
         let s;
         try { s = JSON.parse(await fsp.readFile(path.join(dir, f), "utf8")); } catch { continue; }
-        if (!s || !s.pid || !s.cwd || (alive && !alive.has(Number(s.pid)))) continue;
+        // Un file malformato si scarta da solo, senza far fallire la lettura degli altri.
+        if (!s || typeof s !== "object" || !s.pid || typeof s.cwd !== "string" || !s.cwd || (alive && !alive.has(Number(s.pid)))) continue;
         out.push({
           pid: s.pid, sessionId: s.sessionId, name: s.name || path.basename(s.cwd),
           status: s.status || "unknown", waitingFor: s.waitingFor || "", cwd: s.cwd,
@@ -684,8 +685,10 @@ async function permAsk(req, res) {
   res.on("close", () => end(null));
   // Per togliere la scheda quando si risponde nel terminale serve la sessione viva (pid + profilo) di adesso.
   const watch = sess && validPid(sess.pid) ? newWatch(sess) : null;
-  PERM.pending.set(id, { item, end, questions, watch, sid: typeof body.session_id === "string" ? body.session_id : "" });
-  if (watch || PERM.pending.get(id).sid) watchPending();
+  // Associazione piu' tardi solo se adesso non c'e' nessun file con questo id (vedi watchPending).
+  const late = !watch && typeof body.session_id === "string" && body.session_id && !matches.length;
+  PERM.pending.set(id, { item, end, questions, watch, sid: typeof body.session_id === "string" ? body.session_id : "", late });
+  if (watch || late) watchPending();
 }
 
 // Risposta data nel terminale: Claude Code non chiude l'hook, quindi la scheda resterebbe fino al tempo
@@ -697,20 +700,28 @@ async function permAsk(req, res) {
 // resta solo il limite di sicurezza dell'hook).
 // Solo ESRCH (nessun processo con quel numero) conta come sessione chiusa; ogni altro esito = viva.
 // Limite: un PID riusato da un altro processo tiene aperta la scheda (resta il limite di sicurezza dell'hook).
-const validPid = (pid) => Number.isInteger(Number(pid)) && Number(pid) > 0;
+const validPid = (pid) => (typeof pid === "number" || (typeof pid === "string" && /^\d{1,10}$/.test(pid))) && Number.isInteger(Number(pid)) && Number(pid) > 0 && Number(pid) <= 0x7fffffff;
 function pidAlive(pid) {
   try { process.kill(Number(pid), 0); return true; } catch (err) { return err.code !== "ESRCH"; }
 }
-const newWatch = (sess) => ({ sessionId: sess.sessionId, pid: Number(sess.pid), profile: sess.profile, seenWaiting: false, notWaiting: 0, gone: 0 });
+// Se il file dice gia' "waiting" quando si associa, conta come visto: una risposta nel terminale prima del
+// giro successivo del controllo toglie comunque la scheda.
+const newWatch = (sess) => ({ sessionId: sess.sessionId, pid: Number(sess.pid), profile: sess.profile, seenWaiting: sess.status === "waiting", notWaiting: 0, gone: 0 });
 
 function watchPending() {
   if (PERM.watcher) return;
   PERM.watcher = setInterval(async () => {
-    const watched = [...PERM.pending.values()].filter((p) => p.watch || p.sid);
+    const watched = [...PERM.pending.values()].filter((p) => p.watch || p.late);
     if (!watched.length) { clearInterval(PERM.watcher); PERM.watcher = null; return; }
     if (PERM.watching) return;
     PERM.watching = true;
     try {
+      // Prima i processi delle sessioni associate: non dipende dalla lettura dei file delle sessioni.
+      for (const p of [...PERM.pending.values()]) {
+        const w = p.watch;
+        if (!w) continue;
+        if (!pidAlive(w.pid)) { w.dead = true; if (++w.gone >= 2) p.end(null); } else { w.dead = false; w.gone = 0; }
+      }
       const sessions = await readSessions(false);
       // Contate dopo la lettura e su tutte le richieste in attesa (anche quelle senza controllo).
       const perSession = new Map();
@@ -718,18 +729,19 @@ function watchPending() {
       for (const p of [...PERM.pending.values()]) {
         const w = p.watch;
         if (!w) {
-          // File della sessione comparso dopo la richiesta: associazione solo se univoca e con il processo vivo.
+          if (!p.late) continue;
+          // File della sessione comparso dopo la richiesta (all'arrivo non ce n'era nessuno con questo id):
+          // associazione solo se e' l'unico, dice "waiting" e il processo e' vivo. Se all'arrivo c'era gia' un
+          // file con lo stesso id non si associa mai: non si saprebbe quale sessione ha fatto la richiesta.
           const cand = sessions.filter((x) => x.sessionId === p.sid);
-          if (cand.length === 1 && validPid(cand[0].pid) && pidAlive(cand[0].pid)) {
-            p.watch = newWatch(cand[0]);
+          if (cand.length === 1 && cand[0].status === "waiting" && validPid(cand[0].pid) && pidAlive(cand[0].pid)) {
+            p.watch = newWatch(cand[0]); p.late = false;
             p.item.session = p.item.session || cand[0].name || ""; p.item.profile = p.item.profile || cand[0].profile || "";
           }
           continue;
         }
-        // Processo della sessione associata sparito (chiusa o terminata): vale anche con file sparito o doppio e
-        // con piu' richieste della stessa sessione. Due letture di fila e la scheda si toglie.
-        if (!pidAlive(w.pid)) { if (++w.gone >= 2) p.end(null); continue; }
-        w.gone = 0;
+        // Processo sparito: gia' contato sopra (vale anche con file sparito o doppio e con piu' richieste).
+        if (w.dead) continue;
         if (perSession.get(w.sessionId) > 1) { w.notWaiting = 0; continue; }
         // Univocita' anche qui: piu' file con lo stesso id (anche comparsi dopo) = nessuna chiusura dal terminale.
         const same = sessions.filter((x) => x.sessionId === w.sessionId);

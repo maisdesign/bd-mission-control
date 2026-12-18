@@ -51,7 +51,11 @@ function post(pathname, body, headers = {}, timeoutMs = 0) {
       res.on("error", () => resolve(null));
     });
     req.on("error", () => resolve(null));
-    if (timeoutMs) req.setTimeout(timeoutMs, () => { req.destroy(); resolve(null); });
+    // Tempo assoluto, non di inattivita': anche una risposta che arriva a pezzi lenti si ferma.
+    if (timeoutMs) {
+      const t = setTimeout(() => { req.destroy(); resolve(null); }, timeoutMs);
+      req.on("close", () => clearTimeout(t));
+    }
     req.end(body);
   });
 }
