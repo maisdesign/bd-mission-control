@@ -4,7 +4,8 @@
 # - clic sinistro: riepilogo nativo (progetti, sessioni, bead); doppio clic su una riga apre quella scheda nel browser;
 # - menu: apri Mission Control, riepilogo, notifiche on/off, esci.
 # Porta: -Port, altrimenti "port" di mission-control.config.json, altrimenti 4747 (come server.mjs).
-param([int]$Port = 0, [int]$PollMs = 5000)
+# -StatusLog (solo per i test): file in cui il tray riscrive ogni 300 ms il testo dell'icona.
+param([int]$Port = 0, [int]$PollMs = 5000, [string]$StatusLog = '')
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -49,8 +50,10 @@ function Test-Port {
 function Start-Server {
   # Finestra di avvio anche se il server l'ha appena lanciato start-mission-control.cmd: il primo /api/state
   # a freddo puo' essere lento. La chiude il primo poll valido.
+  # Porta gia' aperta = server non lanciato da qui: una risposta sbagliata (codice HTTP o forma non valida) chiude
+  # subito la finestra e mostra l'errore (bmc-8xb); restano coperti solo i silenzi del primo /api/state lento.
   $script:startWatch = [System.Diagnostics.Stopwatch]::StartNew()
-  if (Test-Port) { return }
+  if (Test-Port) { $script:portWasOpen = $true; return }
   Start-Process -WindowStyle Hidden -FilePath node -ArgumentList ('"' + (Join-Path $here 'server.mjs') + '"') -WorkingDirectory $here
 }
 
@@ -216,7 +219,8 @@ function Test-StateShape($o) {
   return $true
 }
 
-function Test-Starting {
+function Test-Starting([bool]$Answered = $false) {
+  if ($Answered -and $script:portWasOpen) { $script:startWatch = $null; return $false }
   if ($script:startWatch -ne $null -and $script:startWatch.ElapsedMilliseconds -lt 90000) {
     $script:state = $null
     $script:loading = $true
@@ -237,6 +241,7 @@ $script:deadline = $null
 $script:loading = $false
 $script:lastError = $null
 $script:startWatch = $null
+$script:portWasOpen = $false
 
 # Finestra di avvio scaduta mentre una richiesta e' ancora in corso: il limite dei 90 s vale comunque.
 # La chiamano Invoke-Poll e un timer proprio, cosi' non dipende da -PollMs.
@@ -285,7 +290,7 @@ function Invoke-Poll {
       }
 
       if ($null -ne $e.Error) {
-        if (Test-Starting) { return }
+        if (Test-Starting ($webEx -and $webEx.Response -is [System.Net.HttpWebResponse])) { return }
         if ($webEx -and $webEx.Response -is [System.Net.HttpWebResponse]) {
           $code = [int]$webEx.Response.StatusCode
           $script:state = $null
@@ -325,7 +330,7 @@ function Invoke-Poll {
       }
 
       if (-not $jsonOk) {
-        if (Test-Starting) { return }
+        if (Test-Starting $true) { return }
         $script:state = $null
         $script:loading = $false
         $script:lastError = 'errore /api/state (risposta non valida)'
@@ -460,10 +465,18 @@ $startTimer = New-Object System.Windows.Forms.Timer
 $startTimer.Interval = 90500
 $startTimer.Add_Tick({ $this.Stop(); Close-StartWindow })
 $startTimer.Start()
+$logTimer = $null
+if ($StatusLog) {
+  $logTimer = New-Object System.Windows.Forms.Timer
+  $logTimer.Interval = 300
+  $logTimer.Add_Tick({ try { [System.IO.File]::WriteAllText($StatusLog, $tray.Text) } catch {} })
+  $logTimer.Start()
+}
 try { [System.Windows.Forms.Application]::Run() }
 finally {
   try { $initTimer.Stop(); $initTimer.Dispose() } catch {}
   try { $startTimer.Stop(); $startTimer.Dispose() } catch {}
+  if ($logTimer) { try { $logTimer.Stop(); $logTimer.Dispose() } catch {} }
   if ($script:deadline) { try { $script:deadline.Stop(); $script:deadline.Dispose() } catch {}; $script:deadline = $null }
   $timer.Stop()
   if ($script:inFlight) { try { $script:inFlight.CancelAsync(); $script:inFlight.Dispose() } catch {} }
