@@ -683,9 +683,9 @@ async function permAsk(req, res) {
   const timer = PERM.waitMs ? setTimeout(() => end(null), PERM.waitMs) : null;
   res.on("close", () => end(null));
   // Per togliere la scheda quando si risponde nel terminale serve la sessione viva (pid + profilo) di adesso.
-  const watch = sess ? { sessionId: sess.sessionId, pid: sess.pid, profile: sess.profile, seenWaiting: false, notWaiting: 0, gone: 0 } : null;
+  const watch = sess && validPid(sess.pid) ? newWatch(sess) : null;
   PERM.pending.set(id, { item, end, questions, watch, sid: typeof body.session_id === "string" ? body.session_id : "" });
-  if (watch) watchPending();
+  if (watch || PERM.pending.get(id).sid) watchPending();
 }
 
 // Risposta data nel terminale: Claude Code non chiude l'hook, quindi la scheda resterebbe fino al tempo
@@ -695,16 +695,18 @@ async function permAsk(req, res) {
 // Nei casi dubbi (file sparito con il processo vivo, file illeggibile, piu' richieste o piu' file della stessa
 // sessione, "waiting" mai visto) non si tocca niente: decide il tempo massimo (permessiAttesaMs; 0 = nessuno,
 // resta solo il limite di sicurezza dell'hook).
+// Solo ESRCH (nessun processo con quel numero) conta come sessione chiusa; ogni altro esito = viva.
+// Limite: un PID riusato da un altro processo tiene aperta la scheda (resta il limite di sicurezza dell'hook).
+const validPid = (pid) => Number.isInteger(Number(pid)) && Number(pid) > 0;
 function pidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return true;
-  try { process.kill(n, 0); return true; } catch (err) { return err.code === "EPERM"; }
+  try { process.kill(Number(pid), 0); return true; } catch (err) { return err.code !== "ESRCH"; }
 }
+const newWatch = (sess) => ({ sessionId: sess.sessionId, pid: Number(sess.pid), profile: sess.profile, seenWaiting: false, notWaiting: 0, gone: 0 });
 
 function watchPending() {
   if (PERM.watcher) return;
   PERM.watcher = setInterval(async () => {
-    const watched = [...PERM.pending.values()].filter((p) => p.watch);
+    const watched = [...PERM.pending.values()].filter((p) => p.watch || p.sid);
     if (!watched.length) { clearInterval(PERM.watcher); PERM.watcher = null; return; }
     if (PERM.watching) return;
     PERM.watching = true;
@@ -715,14 +717,22 @@ function watchPending() {
       for (const p of PERM.pending.values()) if (p.sid) perSession.set(p.sid, (perSession.get(p.sid) || 0) + 1);
       for (const p of [...PERM.pending.values()]) {
         const w = p.watch;
-        if (!w) continue;
-        if (perSession.get(w.sessionId) > 1) { w.notWaiting = 0; continue; }
-        // Univocita' anche qui: piu' file con lo stesso id (anche comparsi dopo) = nessuna chiusura automatica.
-        const same = sessions.filter((x) => x.sessionId === w.sessionId);
-        if (same.length > 1) { w.notWaiting = 0; w.gone = 0; continue; }
-        // Processo della sessione sparito (chiusa o terminata, anche senza file): due letture di fila e la scheda si toglie.
+        if (!w) {
+          // File della sessione comparso dopo la richiesta: associazione solo se univoca e con il processo vivo.
+          const cand = sessions.filter((x) => x.sessionId === p.sid);
+          if (cand.length === 1 && validPid(cand[0].pid) && pidAlive(cand[0].pid)) {
+            p.watch = newWatch(cand[0]);
+            p.item.session = p.item.session || cand[0].name || ""; p.item.profile = p.item.profile || cand[0].profile || "";
+          }
+          continue;
+        }
+        // Processo della sessione associata sparito (chiusa o terminata): vale anche con file sparito o doppio e
+        // con piu' richieste della stessa sessione. Due letture di fila e la scheda si toglie.
         if (!pidAlive(w.pid)) { if (++w.gone >= 2) p.end(null); continue; }
         w.gone = 0;
+        if (perSession.get(w.sessionId) > 1) { w.notWaiting = 0; continue; }
+        // Univocita' anche qui: piu' file con lo stesso id (anche comparsi dopo) = nessuna chiusura dal terminale.
+        const same = sessions.filter((x) => x.sessionId === w.sessionId);
         const s = same.length === 1 && Number(same[0].pid) === Number(w.pid) && same[0].profile === w.profile ? same[0] : null;
         if (!s) { w.notWaiting = 0; continue; }
         if (s.status === "waiting") { w.seenWaiting = true; w.notWaiting = 0; }

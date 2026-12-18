@@ -33,7 +33,9 @@ if (port < 1 || port > 65535) quiet();
 // il pannello raccoglie le risposte e qui diventano updatedInput.answers ({ "testo domanda": "risposta" }).
 const SKIP = new Set(["ExitPlanMode"]);
 
-function post(pathname, body, headers = {}) {
+// timeoutMs: per la sfida iniziale. Un servizio che accetta la connessione e tace non deve tenere l'hook
+// fermo fino al limite di sicurezza: dopo il tempo la richiesta si chiude e decide il terminale.
+function post(pathname, body, headers = {}, timeoutMs = 0) {
   return new Promise((resolve) => {
     const req = http.request({
       host: "127.0.0.1", port, path: pathname, method: "POST",
@@ -49,6 +51,7 @@ function post(pathname, body, headers = {}) {
       res.on("error", () => resolve(null));
     });
     req.on("error", () => resolve(null));
+    if (timeoutMs) req.setTimeout(timeoutMs, () => { req.destroy(); resolve(null); });
     req.end(body);
   });
 }
@@ -73,7 +76,7 @@ async function main(raw) {
   if (!key || typeof key.hookKey !== "string" || !/^[0-9a-f]{64}$/.test(key.hookKey)) return;
 
   const nonce = crypto.randomBytes(24).toString("hex");
-  const hello = await post("/api/permessi/ciao", JSON.stringify({ nonce }));
+  const hello = await post("/api/permessi/ciao", JSON.stringify({ nonce }), {}, 10000);
   const want = crypto.createHmac("sha256", key.hookKey).update(`mc-server:${nonce}`).digest();
   const got = hello && typeof hello.proof === "string" && /^[0-9a-f]{64}$/.test(hello.proof) ? Buffer.from(hello.proof, "hex") : null;
   if (!got || !crypto.timingSafeEqual(got, want)) return;

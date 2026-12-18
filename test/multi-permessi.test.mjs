@@ -531,3 +531,73 @@ test('permessi: sessione chiusa (processo sparito) toglie la scheda', { timeout:
   assert.deepEqual(await hook, { code: 0, out: '' });
   assert.equal(JSON.parse((await raw(port, { path: '/api/permessi' })).body).items.length, 0);
 });
+
+// Processo finto che fa da sessione Claude viva; kill() la "chiude".
+function fakeSession(t) {
+  const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  const gone = new Promise((ok) => c.once('exit', ok));
+  t.after(async () => { if (c.exitCode === null && c.signalCode === null) c.kill(); await gone; });
+  return { pid: c.pid, close: async () => { c.kill(); await gone; } };
+}
+const itemsNow = async (port) => JSON.parse((await raw(port, { path: '/api/permessi' })).body).items;
+
+test('permessi: sessione chiusa toglie le schede anche con due richieste o con il file sparito', { timeout: 25000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const a = fakeSession(t);
+  const fa = join(sessions, `${a.pid}.json`);
+  await writeFile(fa, JSON.stringify({ pid: a.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Due', status: 'waiting' }));
+  const h1 = runHook(port, env, askInput('Bash', { command: 'uno' }));
+  const h2 = runHook(port, env, askInput('Bash', { command: 'due' }));
+  await waitItems(port, 2);
+  await new Promise((s) => setTimeout(s, 2500));
+  assert.equal((await itemsNow(port)).length, 2, 'processo vivo: le schede restano');
+  await a.close();
+  assert.deepEqual(await Promise.all([h1, h2]), [{ code: 0, out: '' }, { code: 0, out: '' }]);
+  assert.equal((await itemsNow(port)).length, 0);
+
+  await rm(fa); // file rimasto della sessione chiusa: con lo stesso id l'associazione non sarebbe univoca
+  const b = fakeSession(t);
+  const fb = join(sessions, `${b.pid}.json`);
+  await writeFile(fb, JSON.stringify({ pid: b.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Sparito', status: 'waiting' }));
+  const h3 = runHook(port, env, askInput());
+  await waitItems(port);
+  await rm(fb);
+  await new Promise((s) => setTimeout(s, 2500));
+  assert.equal((await itemsNow(port)).length, 1, 'file sparito ma processo vivo: la scheda resta');
+  await b.close();
+  assert.deepEqual(await h3, { code: 0, out: '' });
+  assert.equal((await itemsNow(port)).length, 0);
+});
+
+test('permessi: file della sessione comparso dopo la richiesta viene associato', { timeout: 25000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].session, '', 'nessun file: nessuna sessione');
+  const c = fakeSession(t);
+  await writeFile(join(sessions, `${c.pid}.json`), JSON.stringify({ pid: c.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Tardiva', status: 'waiting' }));
+  await new Promise((s) => setTimeout(s, 2500));
+  const now = await itemsNow(port);
+  assert.equal(now.length, 1);
+  assert.equal(now[0].session, 'Tardiva');
+  await c.close();
+  assert.deepEqual(await hook, { code: 0, out: '' });
+  assert.equal((await itemsNow(port)).length, 0);
+});
+
+test("permessi: un servizio che tace sulla porta non tiene fermo l'hook", { timeout: 25000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bmc-perm-mute-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const socks = new Set();
+  const mute = http.createServer(() => {});
+  mute.on('connection', (s) => { socks.add(s); s.on('close', () => socks.delete(s)); });
+  await new Promise((ok) => mute.listen(0, '127.0.0.1', ok));
+  t.after(() => new Promise((ok) => { for (const s of socks) s.destroy(); mute.close(ok); }));
+  const port = mute.address().port;
+  await mkdir(join(dir, 'mission-control'));
+  await writeFile(join(dir, 'mission-control', `permessi-${port}.json`), JSON.stringify({ hookKey: 'e'.repeat(64), pageKey: 'f'.repeat(64) }));
+  const start = Date.now();
+  assert.deepEqual(await runHook(port, { ...process.env, LOCALAPPDATA: dir }, askInput()), { code: 0, out: '' });
+  const ms = Date.now() - start;
+  assert.ok(ms >= 9000 && ms < 20000, `uscito dopo ${ms} ms`);
+});
