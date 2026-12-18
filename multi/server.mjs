@@ -639,11 +639,15 @@ async function permAsk(req, res) {
     const { root } = await resolveProject(String(body.cwd)).catch(() => ({ root: "" }));
     if (root && (CFG.scanExclude || []).some((ex) => normPath(ex) === normPath(root))) return nobody();
   }
-  const sessions = await readSessions().catch(() => []);
+  // Tutti i file, non solo quelli dei processi claude gia' nella cache dei PID: una sessione appena aperta puo'
+  // non esserci ancora, e senza di lei l'associazione sembrerebbe univoca con un'altra sessione con lo stesso id.
+  // Si scartano solo i file di processi sicuramente spariti (ESRCH).
+  const sessions = await readSessions(false).catch(() => []);
   if (closed || res.destroyed) return;
   // Solo un'associazione univoca: con due sessioni vive con lo stesso id non si sceglie a caso.
-  const matches = typeof body.session_id === "string" && body.session_id ? sessions.filter((s) => s.sessionId === body.session_id) : [];
-  const sess = matches.length === 1 ? matches[0] : null;
+  const matches = typeof body.session_id === "string" && body.session_id
+    ? sessions.filter((s) => s.sessionId === body.session_id && (!validPid(s.pid) || pidAlive(s.pid))) : [];
+  const sess = matches.length === 1 && validPid(matches[0].pid) ? matches[0] : null;
   const id = crypto.randomBytes(12).toString("base64url");
   const tool = typeof body.tool_name === "string" ? body.tool_name : "?";
   const desc = body.tool_input && typeof body.tool_input.description === "string" ? body.tool_input.description : "";

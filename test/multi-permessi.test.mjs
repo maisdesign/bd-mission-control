@@ -664,3 +664,32 @@ test("permessi: un servizio che risponde a pezzi lenti non tiene fermo l'hook", 
   const ms = Date.now() - start;
   assert.ok(ms >= 9000 && ms < 20000, `uscito dopo ${ms} ms`);
 });
+
+test('permessi: con il filtro dei processi attivo la sessione appena aperta viene comunque associata', { timeout: 20000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t, { checkSessionPids: true });
+  const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true });
+  await new Promise((ok) => dead.once('exit', ok));
+  await writeFile(join(sessions, `${dead.pid}.json`), JSON.stringify({ pid: dead.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Vecchia', status: 'idle' }));
+  const c = fakeSession(t); // non e' un processo claude.exe: non e' nella cache dei PID
+  await writeFile(join(sessions, `${c.pid}.json`), JSON.stringify({ pid: c.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Nuova', status: 'waiting' }));
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].session, 'Nuova', 'file di un processo sparito scartato, sessione viva associata subito');
+  await c.close();
+  assert.deepEqual(await hook, { code: 0, out: '' });
+});
+
+test('permessi: con un secondo file comparso dopo, la chiusura della sessione associata toglie la scheda', { timeout: 25000 }, async (t) => {
+  const { port, env, sessions } = await startServer(t);
+  const a = fakeSession(t), b = fakeSession(t);
+  await writeFile(join(sessions, `${a.pid}.json`), JSON.stringify({ pid: a.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Prima', status: 'waiting' }));
+  const hook = runHook(port, env, askInput());
+  const d = await waitItems(port);
+  assert.equal(d.items[0].session, 'Prima');
+  await writeFile(join(sessions, `${b.pid}.json`), JSON.stringify({ pid: b.pid, sessionId: 'sess-1', cwd: tmpdir(), name: 'Seconda', status: 'idle' }));
+  await new Promise((s) => setTimeout(s, 2500));
+  assert.equal((await itemsNow(port)).length, 1, 'due file, processo associato vivo: la scheda resta');
+  await a.close();
+  assert.deepEqual(await hook, { code: 0, out: '' });
+  assert.equal((await itemsNow(port)).length, 0);
+});

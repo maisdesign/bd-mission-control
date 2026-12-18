@@ -78,7 +78,9 @@ first answer wins. Claude Code does not stop the hook when you answer in the ter
 watches the session file: once the session was "waiting" and is no longer, the card disappears. It also
 disappears when the session's process is gone (session closed). With `permessiAttesaMs` above 0 the card
 disappears after that time anyway and only the terminal is left; with the default 0 it waits like the
-terminal. The hook stops by itself just under its 24 h `timeout` (86400 s): Claude Code documents a 600 s
+terminal. Dropping the card when you answer in the terminal needs the request to be linked to its session
+file (same session id, one file only): when it is not, the card stays until you answer from the page or the
+hook stops by itself. The hook stops by itself just under its 24 h `timeout` (86400 s): Claude Code documents a 600 s
 default but no maximum.
 `ExitPlanMode` stays in the terminal. There is no "always allow".
 
